@@ -1,0 +1,267 @@
+`timescale 1ns/1ps
+
+module domofon_edge_accel_mm #(
+  parameter int MAX_WIDTH = 2048
+) (
+  input  logic        clk,
+  input  logic        rst_n,
+
+  input  logic [5:0]  avs_address,
+  input  logic        avs_read,
+  input  logic        avs_write,
+  input  logic [31:0] avs_writedata,
+  output logic [31:0] avs_readdata,
+  output logic        avs_waitrequest,
+
+  input  logic        ast_in_valid,
+  output logic        ast_in_ready,
+  input  logic [31:0] ast_in_data,
+  input  logic        ast_in_startofpacket,
+  input  logic        ast_in_endofpacket,
+
+  output logic        ast_edge_valid,
+  input  logic        ast_edge_ready,
+  output logic [7:0]  ast_edge_data,
+  output logic        ast_edge_startofpacket,
+  output logic        ast_edge_endofpacket,
+
+  output logic        irq
+);
+  localparam logic [5:0] ADDR_CONTROL        = 6'h00;
+  localparam logic [5:0] ADDR_STATUS         = 6'h01;
+  localparam logic [5:0] ADDR_FRAME_SIZE     = 6'h02;
+  localparam logic [5:0] ADDR_FACE_ROI_XY    = 6'h03;
+  localparam logic [5:0] ADDR_FACE_ROI_WH    = 6'h04;
+  localparam logic [5:0] ADDR_LIGHT_ROI_XY   = 6'h05;
+  localparam logic [5:0] ADDR_LIGHT_ROI_WH   = 6'h06;
+  localparam logic [5:0] ADDR_EDGE_THRESHOLD = 6'h07;
+  localparam logic [5:0] ADDR_SRC_ADDR_LO    = 6'h08;
+  localparam logic [5:0] ADDR_SRC_ADDR_HI    = 6'h09;
+  localparam logic [5:0] ADDR_EDGE_ADDR_LO   = 6'h0a;
+  localparam logic [5:0] ADDR_EDGE_ADDR_HI   = 6'h0b;
+  localparam logic [5:0] ADDR_GRAY_ADDR_LO   = 6'h0c;
+  localparam logic [5:0] ADDR_GRAY_ADDR_HI   = 6'h0d;
+  localparam logic [5:0] ADDR_SRC_STRIDE     = 6'h0e;
+  localparam logic [5:0] ADDR_EDGE_STRIDE    = 6'h0f;
+  localparam logic [5:0] ADDR_LAP_COUNT      = 6'h10;
+  localparam logic [5:0] ADDR_LAP_SUM_LO     = 6'h12;
+  localparam logic [5:0] ADDR_LAP_SUM_HI     = 6'h13;
+  localparam logic [5:0] ADDR_LAP_SUMSQ_LO   = 6'h14;
+  localparam logic [5:0] ADDR_LAP_SUMSQ_HI   = 6'h15;
+  localparam logic [5:0] ADDR_LIGHT_COUNT    = 6'h16;
+  localparam logic [5:0] ADDR_LIGHT_SUM_LO   = 6'h18;
+  localparam logic [5:0] ADDR_LIGHT_SUM_HI   = 6'h19;
+  localparam int MAX_WIDTH_LIMIT = (MAX_WIDTH > 65535) ? 65535 : MAX_WIDTH;
+
+  logic        control_enable;
+  logic        control_irq_enable;
+  logic        control_bgr_order;
+  logic        status_busy;
+  logic        status_done;
+  logic        status_error;
+
+  logic [15:0] cfg_width;
+  logic [15:0] cfg_height;
+  logic [15:0] cfg_face_x;
+  logic [15:0] cfg_face_y;
+  logic [15:0] cfg_face_w;
+  logic [15:0] cfg_face_h;
+  logic [15:0] cfg_light_x;
+  logic [15:0] cfg_light_y;
+  logic [15:0] cfg_light_w;
+  logic [15:0] cfg_light_h;
+  logic [15:0] cfg_edge_threshold;
+
+  logic [63:0] src_addr;
+  logic [63:0] edge_addr;
+  logic [63:0] gray_addr;
+  logic [31:0] src_stride;
+  logic [31:0] edge_stride;
+
+  logic        stream_in_valid;
+  logic        stream_in_ready;
+  logic        frame_done;
+  logic [31:0] lap_count;
+  logic signed [63:0] lap_sum;
+  logic [63:0] lap_sumsq;
+  logic [31:0] light_count;
+  logic [63:0] light_sum;
+
+  logic config_valid;
+  logic frame_start_accept;
+
+  assign avs_waitrequest = 1'b0;
+  assign config_valid = (cfg_width != 16'd0) &&
+                        (cfg_height != 16'd0) &&
+                        (cfg_width <= MAX_WIDTH_LIMIT);
+
+  assign stream_in_valid = ast_in_valid && control_enable && config_valid;
+  assign ast_in_ready = control_enable && config_valid && stream_in_ready;
+  assign frame_start_accept = stream_in_valid && stream_in_ready &&
+                              ast_in_startofpacket;
+  assign irq = status_done && control_irq_enable;
+
+  domofon_edge_stream_wrapper #(
+    .MAX_WIDTH(MAX_WIDTH)
+  ) stream_wrapper (
+    .clk(clk),
+    .rst_n(rst_n),
+    .cfg_width(cfg_width),
+    .cfg_height(cfg_height),
+    .cfg_face_x(cfg_face_x),
+    .cfg_face_y(cfg_face_y),
+    .cfg_face_w(cfg_face_w),
+    .cfg_face_h(cfg_face_h),
+    .cfg_light_x(cfg_light_x),
+    .cfg_light_y(cfg_light_y),
+    .cfg_light_w(cfg_light_w),
+    .cfg_light_h(cfg_light_h),
+    .cfg_edge_threshold(cfg_edge_threshold),
+    .cfg_bgr_order(control_bgr_order),
+    .in_valid(stream_in_valid),
+    .in_ready(stream_in_ready),
+    .in_data(ast_in_data[23:0]),
+    .in_startofpacket(ast_in_startofpacket),
+    .edge_valid(ast_edge_valid),
+    .edge_ready(ast_edge_ready),
+    .edge_data(ast_edge_data),
+    .edge_startofpacket(ast_edge_startofpacket),
+    .edge_endofpacket(ast_edge_endofpacket),
+    .frame_done(frame_done),
+    .lap_count(lap_count),
+    .lap_sum(lap_sum),
+    .lap_sumsq(lap_sumsq),
+    .light_count(light_count),
+    .light_sum(light_sum)
+  );
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      control_enable <= 1'b0;
+      control_irq_enable <= 1'b0;
+      control_bgr_order <= 1'b1;
+      status_busy <= 1'b0;
+      status_done <= 1'b0;
+      status_error <= 1'b0;
+      cfg_width <= 16'd1920;
+      cfg_height <= 16'd1080;
+      cfg_face_x <= 16'd0;
+      cfg_face_y <= 16'd0;
+      cfg_face_w <= 16'd0;
+      cfg_face_h <= 16'd0;
+      cfg_light_x <= 16'd0;
+      cfg_light_y <= 16'd0;
+      cfg_light_w <= 16'd0;
+      cfg_light_h <= 16'd0;
+      cfg_edge_threshold <= 16'd96;
+      src_addr <= 64'd0;
+      edge_addr <= 64'd0;
+      gray_addr <= 64'd0;
+      src_stride <= 32'd0;
+      edge_stride <= 32'd0;
+    end else begin
+      if (frame_start_accept) begin
+        status_busy <= 1'b1;
+        status_done <= 1'b0;
+      end
+
+      if (frame_done) begin
+        status_busy <= 1'b0;
+        status_done <= 1'b1;
+      end
+
+      if (avs_write) begin
+        unique case (avs_address)
+          ADDR_CONTROL: begin
+            control_irq_enable <= avs_writedata[1];
+            control_bgr_order <= avs_writedata[2];
+            if (avs_writedata[0] && config_valid) begin
+              control_enable <= 1'b1;
+            end else if (!avs_writedata[0]) begin
+              control_enable <= 1'b0;
+              status_busy <= 1'b0;
+            end
+            if (avs_writedata[0] && !config_valid) begin
+              status_error <= 1'b1;
+            end
+          end
+          ADDR_STATUS: begin
+            if (avs_writedata[1]) begin
+              status_done <= 1'b0;
+            end
+            if (avs_writedata[2]) begin
+              status_error <= 1'b0;
+            end
+          end
+          ADDR_FRAME_SIZE: begin
+            cfg_width <= avs_writedata[15:0];
+            cfg_height <= avs_writedata[31:16];
+          end
+          ADDR_FACE_ROI_XY: begin
+            cfg_face_x <= avs_writedata[15:0];
+            cfg_face_y <= avs_writedata[31:16];
+          end
+          ADDR_FACE_ROI_WH: begin
+            cfg_face_w <= avs_writedata[15:0];
+            cfg_face_h <= avs_writedata[31:16];
+          end
+          ADDR_LIGHT_ROI_XY: begin
+            cfg_light_x <= avs_writedata[15:0];
+            cfg_light_y <= avs_writedata[31:16];
+          end
+          ADDR_LIGHT_ROI_WH: begin
+            cfg_light_w <= avs_writedata[15:0];
+            cfg_light_h <= avs_writedata[31:16];
+          end
+          ADDR_EDGE_THRESHOLD: cfg_edge_threshold <= avs_writedata[15:0];
+          ADDR_SRC_ADDR_LO: src_addr[31:0] <= avs_writedata;
+          ADDR_SRC_ADDR_HI: src_addr[63:32] <= avs_writedata;
+          ADDR_EDGE_ADDR_LO: edge_addr[31:0] <= avs_writedata;
+          ADDR_EDGE_ADDR_HI: edge_addr[63:32] <= avs_writedata;
+          ADDR_GRAY_ADDR_LO: gray_addr[31:0] <= avs_writedata;
+          ADDR_GRAY_ADDR_HI: gray_addr[63:32] <= avs_writedata;
+          ADDR_SRC_STRIDE: src_stride <= avs_writedata;
+          ADDR_EDGE_STRIDE: edge_stride <= avs_writedata;
+          default: begin
+          end
+        endcase
+      end
+    end
+  end
+
+  always_comb begin
+    avs_readdata = 32'd0;
+
+    if (avs_read) begin
+      unique case (avs_address)
+        ADDR_CONTROL: avs_readdata = {29'd0, control_bgr_order,
+                                      control_irq_enable, control_enable};
+        ADDR_STATUS: avs_readdata = {29'd0, status_error, status_done,
+                                     status_busy};
+        ADDR_FRAME_SIZE: avs_readdata = {cfg_height, cfg_width};
+        ADDR_FACE_ROI_XY: avs_readdata = {cfg_face_y, cfg_face_x};
+        ADDR_FACE_ROI_WH: avs_readdata = {cfg_face_h, cfg_face_w};
+        ADDR_LIGHT_ROI_XY: avs_readdata = {cfg_light_y, cfg_light_x};
+        ADDR_LIGHT_ROI_WH: avs_readdata = {cfg_light_h, cfg_light_w};
+        ADDR_EDGE_THRESHOLD: avs_readdata = {16'd0, cfg_edge_threshold};
+        ADDR_SRC_ADDR_LO: avs_readdata = src_addr[31:0];
+        ADDR_SRC_ADDR_HI: avs_readdata = src_addr[63:32];
+        ADDR_EDGE_ADDR_LO: avs_readdata = edge_addr[31:0];
+        ADDR_EDGE_ADDR_HI: avs_readdata = edge_addr[63:32];
+        ADDR_GRAY_ADDR_LO: avs_readdata = gray_addr[31:0];
+        ADDR_GRAY_ADDR_HI: avs_readdata = gray_addr[63:32];
+        ADDR_SRC_STRIDE: avs_readdata = src_stride;
+        ADDR_EDGE_STRIDE: avs_readdata = edge_stride;
+        ADDR_LAP_COUNT: avs_readdata = lap_count;
+        ADDR_LAP_SUM_LO: avs_readdata = lap_sum[31:0];
+        ADDR_LAP_SUM_HI: avs_readdata = lap_sum[63:32];
+        ADDR_LAP_SUMSQ_LO: avs_readdata = lap_sumsq[31:0];
+        ADDR_LAP_SUMSQ_HI: avs_readdata = lap_sumsq[63:32];
+        ADDR_LIGHT_COUNT: avs_readdata = light_count;
+        ADDR_LIGHT_SUM_LO: avs_readdata = light_sum[31:0];
+        ADDR_LIGHT_SUM_HI: avs_readdata = light_sum[63:32];
+        default: avs_readdata = 32'd0;
+      endcase
+    end
+  end
+endmodule

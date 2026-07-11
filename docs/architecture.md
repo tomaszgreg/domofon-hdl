@@ -75,7 +75,7 @@ Wejscie to strumien pikseli w kolejnosci row-major. Wyjscia:
 
 Wrapper dodaje:
 
-- rejestry AXI4-Lite,
+- rejestry Avalon-MM,
 - deskryptory buforow DMA,
 - status `busy/done/error`,
 - przerwanie konca klatki.
@@ -106,6 +106,19 @@ Na DE25-Nano mozemy uzyc dwoch wariantow buforowania:
 
 W obu wariantach kontrakt software pozostaje podobny: fizyczny adres klatki
 wejsciowej, adres edge map, konfiguracja progow/ROI i status konca ramki.
+
+`domofon_edge_accel_mm` jest pierwszym topem systemowym dla Platform Designer.
+Laczy `domofon_edge_stream_wrapper` z:
+
+- slave Avalon-MM dla rejestrow konfiguracji i statusu,
+- sink Avalon-ST dla pikseli BGR/RGB z DMA,
+- source Avalon-ST dla spakowanej 1-bit mapy krawedzi,
+- wyjsciem `irq`, aktywnym gdy `done && irq_enable`.
+
+Rejestry adresow i stride sa przechowywane w bloku, ale sam obecny RTL nie jest
+jeszcze masterem pamieci. Pierwszy wariant integracji powinien uzyc mSGDMA:
+software programuje deskryptory mSGDMA, a rejestry akceleratora trzymaja
+konfiguracje obrazu, ROI i progow.
 
 ### Etap C: detekcja telefonu
 

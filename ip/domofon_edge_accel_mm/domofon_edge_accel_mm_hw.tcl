@@ -1,0 +1,95 @@
+package require -exact qsys 26.1
+
+set ::domofon_edge_accel_ip_dir [file dirname [info script]]
+
+set_module_property NAME domofon_edge_accel_mm
+set_module_property DISPLAY_NAME "Domofon Edge Accelerator MM"
+set_module_property DESCRIPTION "Avalon-MM/Avalon-ST wrapper for domofon image pre-processing"
+set_module_property VERSION 0.1
+set_module_property GROUP "Domofon"
+set_module_property AUTHOR "domofon"
+set_module_property INTERNAL false
+set_module_property OPAQUE_ADDRESS_MAP false
+set_module_property INSTANTIATE_IN_SYSTEM_MODULE true
+set_module_property EDITABLE true
+set_module_property ANALYZE_HDL true
+set_module_property SUPPORTED_DEVICE_FAMILIES {"Agilex 5"}
+
+add_parameter MAX_WIDTH INTEGER 2048
+set_parameter_property MAX_WIDTH DISPLAY_NAME "Maximum frame width"
+set_parameter_property MAX_WIDTH ALLOWED_RANGES 64:65535
+set_parameter_property MAX_WIDTH HDL_PARAMETER true
+
+add_fileset quartus_synth QUARTUS_SYNTH domofon_edge_accel_add_files
+set_fileset_property quartus_synth TOP_LEVEL domofon_edge_accel_mm
+set_fileset_property quartus_synth ENABLE_RELATIVE_INCLUDE_PATHS false
+
+add_fileset sim_verilog SIM_VERILOG domofon_edge_accel_add_files
+set_fileset_property sim_verilog TOP_LEVEL domofon_edge_accel_mm
+set_fileset_property sim_verilog ENABLE_RELATIVE_INCLUDE_PATHS false
+
+proc domofon_edge_accel_add_files {entity_name} {
+  set rtl_dir [file join $::domofon_edge_accel_ip_dir .. .. rtl]
+  add_fileset_file preproc_pkg.sv SYSTEM_VERILOG PATH [file join $rtl_dir preproc_pkg.sv]
+  add_fileset_file domofon_pixel_core.sv SYSTEM_VERILOG PATH [file join $rtl_dir domofon_pixel_core.sv]
+  add_fileset_file domofon_edge_stream_wrapper.sv SYSTEM_VERILOG PATH [file join $rtl_dir domofon_edge_stream_wrapper.sv]
+  add_fileset_file domofon_edge_accel_mm.sv SYSTEM_VERILOG PATH [file join $rtl_dir domofon_edge_accel_mm.sv] TOP_LEVEL_FILE
+}
+
+add_interface clk clock sink
+set_interface_property clk clockRate 100000000
+add_interface_port clk clk clk Input 1
+
+add_interface reset reset sink
+set_interface_property reset associatedClock clk
+set_interface_property reset synchronousEdges DEASSERT
+add_interface_port reset rst_n reset_n Input 1
+
+add_interface csr avalon slave
+set_interface_property csr addressAlignment NATIVE
+set_interface_property csr addressUnits WORDS
+set_interface_property csr addressSpan 256
+set_interface_property csr associatedClock clk
+set_interface_property csr associatedReset reset
+set_interface_property csr bitsPerSymbol 8
+set_interface_property csr explicitAddressSpan 1
+set_interface_property csr readLatency 0
+set_interface_property csr readWaitTime 0
+set_interface_property csr writeWaitTime 0
+add_interface_port csr avs_address address Input 6
+add_interface_port csr avs_read read Input 1
+add_interface_port csr avs_write write Input 1
+add_interface_port csr avs_writedata writedata Input 32
+add_interface_port csr avs_readdata readdata Output 32
+add_interface_port csr avs_waitrequest waitrequest Output 1
+
+add_interface pixels_in avalon_streaming sink
+set_interface_property pixels_in associatedClock clk
+set_interface_property pixels_in associatedReset reset
+set_interface_property pixels_in dataBitsPerSymbol 8
+set_interface_property pixels_in symbolsPerBeat 4
+set_interface_property pixels_in readyLatency 0
+add_interface_port pixels_in ast_in_valid valid Input 1
+add_interface_port pixels_in ast_in_ready ready Output 1
+add_interface_port pixels_in ast_in_data data Input 32
+add_interface_port pixels_in ast_in_startofpacket startofpacket Input 1
+add_interface_port pixels_in ast_in_endofpacket endofpacket Input 1
+
+add_interface edge_out avalon_streaming source
+set_interface_property edge_out associatedClock clk
+set_interface_property edge_out associatedReset reset
+set_interface_property edge_out dataBitsPerSymbol 8
+set_interface_property edge_out symbolsPerBeat 1
+set_interface_property edge_out readyLatency 0
+add_interface_port edge_out ast_edge_valid valid Output 1
+add_interface_port edge_out ast_edge_ready ready Input 1
+add_interface_port edge_out ast_edge_data data Output 8
+add_interface_port edge_out ast_edge_startofpacket startofpacket Output 1
+add_interface_port edge_out ast_edge_endofpacket endofpacket Output 1
+
+add_interface irq interrupt sender
+set_interface_property irq associatedAddressablePoint csr
+set_interface_property irq associatedClock clk
+set_interface_property irq associatedReset reset
+set_interface_property irq irqScheme NONE
+add_interface_port irq irq irq Output 1
