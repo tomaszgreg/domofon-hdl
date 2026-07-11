@@ -1,0 +1,18 @@
+<?xml version="1.0" encoding="utf-8"?>
+<internal_error>
+	<sub_system>ERR</sub_system>
+	<callstack>	   0x4057f6: quartus_map + 0x4057f6 (_Z9qsyn_mainiPPKc + 0x7f6)
+	0x7fb4ae126e4c: ccl_msg + 0x44e4c (_Z15msg_main_threadPv + 0x10)
+	0x7fb4ae1288f9: ccl_msg + 0x468f9 (_Z18msg_thread_wrapperPFPvS_ES_ + 0x8c)
+	0x7fb4ae93375d: ccl_mem + 0x1375d (_Z18mem_thread_wrapperPFPvS_ES_ + 0x9d)
+	0x7fb4920c42c8: ccl_err + 0xe2c8 (_Z18err_thread_wrapperPFPvS_ES_ + 0x1e)
+	0x7fb4ae127646: ccl_msg + 0x45646 (_Z12msg_exe_mainiPPKcPFiiS1_E + 0xc2)
+	0x7fb4a8627741: c + 0x27741
+	0x7fb4a8627879: c + 0x27879 (__libc_start_main + 0x89)
+	   0x40436a: quartus_map + 0x40436a (_start + 0x2a)
+</callstack>
+	<error>*** Fatal Error: Command quartus_map is no longer supported. Please use quartus_syn.</error>
+	<date>Fri Jul 10 20:29:57 2026
+</date>
+	<version>Version 26.1.0 Build 110 03/26/2026 SC Pro Edition</version>
+</internal_error>

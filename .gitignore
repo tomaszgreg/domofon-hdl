@@ -1,0 +1,13 @@
+build/
+db/
+incremental_db/
+output_files/
+*.qws
+*.qdf
+*.rpt
+*.summary
+*.smsg
+*.jdi
+*.sof
+*.pof
+*.sta.rpt
