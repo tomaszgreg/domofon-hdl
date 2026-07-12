@@ -243,8 +243,21 @@ module domofon_pixel_core #(
         row2_s2 <= gray_next;
 
         if (light_hit) begin
-          light_count <= light_count + 32'd1;
-          light_sum <= light_sum + {56'd0, gray_next};
+          // frame_start (SOP) arrives on the same cycle the first pixel is
+          // accepted, in the same always_ff: the plain increment here used
+          // to override the frame_start clear above (last assignment wins),
+          // so light_count/light_sum silently accumulated across frames
+          // whenever the light ROI contained pixel (0,0). Verified on
+          // hardware: light_count grew by exactly width*height per frame
+          // while lap_count (guarded by x>=2&&y>=2, so never conflicting)
+          // reset correctly. Load-first instead of accumulate on SOP.
+          if (frame_start) begin
+            light_count <= 32'd1;
+            light_sum <= {56'd0, gray_next};
+          end else begin
+            light_count <= light_count + 32'd1;
+            light_sum <= light_sum + {56'd0, gray_next};
+          end
         end
 
         if (x >= 16'd2 && y >= 16'd2) begin
