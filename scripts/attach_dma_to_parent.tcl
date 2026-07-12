@@ -60,7 +60,7 @@ set read_csr_base [domofon_optional domofon_attach_read_csr_base 0x20000]
 set read_desc_base [domofon_optional domofon_attach_read_desc_base 0x20020]
 set write_csr_base [domofon_optional domofon_attach_write_csr_base 0x20040]
 set write_desc_base [domofon_optional domofon_attach_write_desc_base 0x20060]
-set accel_csr_base [domofon_optional domofon_attach_accel_csr_base 0x20100]
+set accel_csr_base [domofon_optional domofon_attach_accel_csr_base 0x20400]
 set read_mem_base [domofon_optional domofon_attach_read_mem_base 0x00000000]
 set write_mem_base [domofon_optional domofon_attach_write_mem_base 0x00000000]
 

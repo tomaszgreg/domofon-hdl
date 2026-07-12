@@ -242,7 +242,7 @@ Domyslna mapa pod lekkim mostkiem HPS:
 0x20020  dma_read_descriptor
 0x20040  dma_write_csr
 0x20060  dma_write_descriptor
-0x20100  accel_csr
+0x20400  accel_csr
 ```
 
 Domyslne numery przerwan na `DOMOFON_ATTACH_IRQ_RECEIVER`:
