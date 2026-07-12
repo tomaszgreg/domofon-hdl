@@ -23,8 +23,10 @@ set_project_property HIDE_FROM_IP_CATALOG {false}
 set_use_testbench_naming_pattern 0 {}
 
 proc add_domofon_edge_accel_component {} {
+  global output_dir
   file mkdir ip/domofon_edge_subsystem
-  add_component accel ip/domofon_edge_subsystem/domofon_edge_accel_mm_0.ip domofon_edge_accel_mm domofon_edge_accel_mm_0
+  set accel_ip_file [file join $output_dir ip domofon_edge_subsystem domofon_edge_accel_mm_0.ip]
+  add_component accel $accel_ip_file domofon_edge_accel_mm domofon_edge_accel_mm_0
   load_component accel
   set_component_project_property HIDE_FROM_IP_CATALOG false
   save_component
@@ -49,7 +51,10 @@ proc add_domofon_edge_accel_component {} {
   set_instantiation_interface_parameter_value csr associatedClock clk
   set_instantiation_interface_parameter_value csr associatedReset reset
   set_instantiation_interface_parameter_value csr bitsPerSymbol 8
-  set_instantiation_interface_parameter_value csr explicitAddressSpan 1
+  # explicitAddressSpan is the span value in bytes, not a boolean -- see the
+  # matching comment in create_dma_subsystem.tcl (value 1 shrank the decoded
+  # csr window to 4 bytes and broke every register past CONTROL).
+  set_instantiation_interface_parameter_value csr explicitAddressSpan 256
   set_instantiation_interface_parameter_value csr readLatency 0
   set_instantiation_interface_parameter_value csr readWaitTime 0
   set_instantiation_interface_parameter_value csr writeWaitTime 0
@@ -84,6 +89,9 @@ proc add_domofon_edge_accel_component {} {
   add_instantiation_interface_port edge_out ast_edge_startofpacket startofpacket 1 STD_LOGIC Output
   add_instantiation_interface_port edge_out ast_edge_endofpacket endofpacket 1 STD_LOGIC Output
 
+  # See create_dma_subsystem.tcl: accel.irq is disabled at the component
+  # level since it's unused in this subsystem.
+
   save_instantiation
 }
 
@@ -109,5 +117,26 @@ set_interface_property csr EXPORT_OF accel.csr
 set_interface_property pixels_in EXPORT_OF accel.pixels_in
 set_interface_property edge_out EXPORT_OF accel.edge_out
 
+proc domofon_absolutize_component_path {qsys_path relative_ref absolute_ref} {
+  set fh [open $qsys_path r]
+  set data [read $fh]
+  close $fh
+
+  set updated [string map [list $relative_ref $absolute_ref] $data]
+  if {[string compare $data $updated] != 0} {
+    set fh [open $qsys_path w]
+    puts -nonewline $fh $updated
+    close $fh
+  }
+}
+
 sync_sysinfo_parameters
-save_system [file join $output_dir ${system_name}.qsys]
+set qsys_path [file join $output_dir ${system_name}.qsys]
+save_system $qsys_path
+
+# See create_dma_subsystem.tcl: rewrite the accel component reference to an
+# absolute path so it still resolves when this subsystem is nested inside a
+# different parent project's .qsys.
+domofon_absolutize_component_path $qsys_path \
+  "build/platform/ip/domofon_edge_subsystem/domofon_edge_accel_mm_0.ip" \
+  [file join $output_dir ip domofon_edge_subsystem domofon_edge_accel_mm_0.ip]

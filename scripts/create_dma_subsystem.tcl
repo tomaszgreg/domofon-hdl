@@ -23,8 +23,10 @@ set_project_property HIDE_FROM_IP_CATALOG {false}
 set_use_testbench_naming_pattern 0 {}
 
 proc add_domofon_edge_accel_component {} {
+  global output_dir
   file mkdir ip/domofon_dma_subsystem
-  add_component accel ip/domofon_dma_subsystem/domofon_edge_accel_mm_0.ip domofon_edge_accel_mm domofon_edge_accel_mm_0
+  set accel_ip_file [file join $output_dir ip domofon_dma_subsystem domofon_edge_accel_mm_0.ip]
+  add_component accel $accel_ip_file domofon_edge_accel_mm domofon_edge_accel_mm_0
   load_component accel
   set_component_project_property HIDE_FROM_IP_CATALOG false
   save_component
@@ -49,7 +51,14 @@ proc add_domofon_edge_accel_component {} {
   set_instantiation_interface_parameter_value csr associatedClock clk
   set_instantiation_interface_parameter_value csr associatedReset reset
   set_instantiation_interface_parameter_value csr bitsPerSymbol 8
-  set_instantiation_interface_parameter_value csr explicitAddressSpan 1
+  # explicitAddressSpan holds the span VALUE in bytes (it is not a boolean
+  # enable flag). Setting it to 1 collapsed the exported csr window to a
+  # single word: qsys_top's map decoded only 0x20100-0x20104, so every accel
+  # register past CONTROL (STATUS, FRAME_SIZE, ROIs, ...) landed in unmapped
+  # bus space and returned bus errors to the HPS (SIGBUS in userspace).
+  # 256 bytes = the full register file per hdl/docs/register_map.md, and
+  # matches the 6-bit word address (64 words) declared above.
+  set_instantiation_interface_parameter_value csr explicitAddressSpan 256
   set_instantiation_interface_parameter_value csr readLatency 0
   set_instantiation_interface_parameter_value csr readWaitTime 0
   set_instantiation_interface_parameter_value csr writeWaitTime 0
@@ -59,6 +68,12 @@ proc add_domofon_edge_accel_component {} {
   add_instantiation_interface_port csr avs_writedata writedata 32 STD_LOGIC_VECTOR Input
   add_instantiation_interface_port csr avs_readdata readdata 32 STD_LOGIC_VECTOR Output
   add_instantiation_interface_port csr avs_waitrequest waitrequest 1 STD_LOGIC Output
+  # Adding ports re-derives the interface parameters, silently reverting any
+  # span configured earlier (verified: the earlier sets ran cleanly yet the
+  # persisted value stayed at the 1-word default). Set the span again AFTER
+  # the ports so the explicit 256-byte window is what actually gets saved.
+  set_instantiation_interface_parameter_value csr addressSpan 256
+  set_instantiation_interface_parameter_value csr explicitAddressSpan 256
 
   add_instantiation_interface pixels_in avalon_streaming INPUT
   set_instantiation_interface_parameter_value pixels_in associatedClock clk
@@ -83,6 +98,10 @@ proc add_domofon_edge_accel_component {} {
   add_instantiation_interface_port edge_out ast_edge_data data 8 STD_LOGIC_VECTOR Output
   add_instantiation_interface_port edge_out ast_edge_startofpacket startofpacket 1 STD_LOGIC Output
   add_instantiation_interface_port edge_out ast_edge_endofpacket endofpacket 1 STD_LOGIC Output
+
+  # accel.irq is disabled at the component level (domofon_edge_accel_mm_hw.tcl)
+  # since it's not exported in this MVP subsystem, so no matching port needs
+  # to be declared here.
 
   save_instantiation
 }
@@ -158,5 +177,82 @@ set_interface_property dma_write_descriptor EXPORT_OF dma_write.descriptor_slave
 set_interface_property dma_write_mm EXPORT_OF dma_write.mm_write
 set_interface_property dma_write_irq EXPORT_OF dma_write.csr_irq
 
+proc domofon_absolutize_component_path {qsys_path relative_ref absolute_ref} {
+  set fh [open $qsys_path r]
+  set data [read $fh]
+  close $fh
+
+  set updated [string map [list $relative_ref $absolute_ref] $data]
+  if {[string compare $data $updated] != 0} {
+    set fh [open $qsys_path w]
+    puts -nonewline $fh $updated
+    close $fh
+  }
+}
+
 sync_sysinfo_parameters
-save_system [file join $output_dir ${system_name}.qsys]
+set qsys_path [file join $output_dir ${system_name}.qsys]
+save_system $qsys_path
+
+# save_system stores the accel component reference relative to the
+# standalone domofon_pixel_core project directory (hdl root). When this
+# system is later nested inside a parent .qsys (e.g. GHRD/qsys_top.qsys)
+# found via --search-path, that relative reference resolves against the
+# PARENT project's directory instead, causing "File not found". Rewrite it
+# to an absolute path so it resolves the same way regardless of who embeds
+# this subsystem.
+domofon_absolutize_component_path $qsys_path \
+  "build/platform/ip/domofon_dma_subsystem/domofon_edge_accel_mm_0.ip" \
+  [file join $output_dir ip domofon_dma_subsystem domofon_edge_accel_mm_0.ip]
+
+# Qsys refuses to persist the explicit 256-byte span set above through
+# set_instantiation_interface_parameter_value (the sets execute cleanly but
+# the saved files keep the 1-word default, collapsing the exported csr
+# window to 4 bytes -- 0x20100..0x20104 in qsys_top's map). Patch the saved
+# XML directly, the same approach domofon_absolutize_component_path already
+# uses. Covers both the plain ipxact parameters (.ip) and the escaped
+# generic-component snapshots (.ip and .qsys), plus the cached address-map
+# strings.
+proc domofon_force_accel_csr_span {path} {
+  set fh [open $path r]
+  set data [read $fh]
+  close $fh
+  set original $data
+
+  # ipxact:parameter blocks (addressSpan / explicitAddressSpan)
+  regsub -all \
+    {(<ipxact:displayName>Address span</ipxact:displayName>\s*<ipxact:value>)1(</ipxact:value>)} \
+    $data {\g{1}256\g{2}} data
+  regsub -all \
+    {(<ipxact:displayName>Explicit address span</ipxact:displayName>\s*<ipxact:value>)1(</ipxact:value>)} \
+    $data {\g{1}256\g{2}} data
+
+  # Escaped generic-component parameter snapshots
+  regsub -all \
+    {(&lt;key&gt;addressSpan&lt;/key&gt;\s*&lt;value&gt;)1(&lt;/value&gt;)} \
+    $data {\g{1}256\g{2}} data
+  regsub -all \
+    {(&lt;key&gt;explicitAddressSpan&lt;/key&gt;\s*&lt;value&gt;)1(&lt;/value&gt;)} \
+    $data {\g{1}256\g{2}} data
+
+  # Cached address-map strings
+  set data [string map \
+    [list "slave name='accel.csr' start='0x0' end='0x4'" \
+          "slave name='accel.csr' start='0x0' end='0x100'"] $data]
+  set data [string map \
+    [list "slave name='csr' start='0x0' end='0x4'" \
+          "slave name='csr' start='0x0' end='0x100'"] $data]
+
+  if {[string compare $original $data] != 0} {
+    set fh [open $path w]
+    puts -nonewline $fh $data
+    close $fh
+    puts "domofon: forced accel csr span to 256 bytes in $path"
+  } else {
+    puts "domofon: WARNING no span patterns found to patch in $path"
+  }
+}
+
+domofon_force_accel_csr_span $qsys_path
+domofon_force_accel_csr_span \
+  [file join $output_dir ip domofon_dma_subsystem domofon_edge_accel_mm_0.ip]
