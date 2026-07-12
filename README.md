@@ -56,10 +56,32 @@ systemem SoC powinna teraz dodac w Platform Designer:
 ## Kolejne kroki
 
 1. Porownac wynik grayscale/Sobel/Laplacian z GoCV na zapisanych klatkach.
-2. Dodac komponent Platform Designer dla `domofon_edge_accel_mm`.
-3. Polaczyc wrapper z mSGDMA i buforami HPS/CMA albo DDR FPGA na DE25-Nano.
+2. Dodac komponent Platform Designer dla `domofon_edge_accel_mm`. (zrobione)
+3. Polaczyc wrapper z mSGDMA i buforem DDR FPGA na DE25-Nano przez
+   `ext_hps_f2sdram_master`/`f2sdram_adapter`. (zrobione, qsys_top kompiluje
+   sie od poczatku do konca bez bledow)
 4. Wpiac backend FPGA do `internal/auth` jako opcjonalny akcelerator shadow.
+   (zrobione "na sucho" w `internal/fpgaaccel` + `internal/auth/phone.go`,
+   tryb `shadow`/`phone-edge`; nieprzetestowane na prawdziwym sprzecie -- patrz
+   uwagi ponizej)
 5. Rozszerzyc tor telefonu o Hough/linie albo o strumieniowy eksport edge map.
+
+### Do zweryfikowania na pierwszym uruchomieniu sprzetu (krok 4)
+
+`internal/fpgaaccel` zaklada UIO (`uio_pdrv_genirq`) dla rejestrow
+`domofon_edge_accel_mm`/mSGDMA i `u-dma-buf` dla buforow ramki -- oba juz
+wymienione w `packagegroup-domofon-accel.bb`, ale bez napisanego jeszcze
+device-tree overlay. Do potwierdzenia po dopisaniu overlay:
+
+- Czy UIO mapuje offset 0 dokladnie na adres qsys `0x20000` (tak zaklada
+  `regionBase` w `internal/fpgaaccel/regs.go`), czy inaczej -- jesli inaczej,
+  zmienic tylko ta jedna stala.
+- Kolejnosc/format zapisu deskryptora mSGDMA (8 slow 32-bit, slowo kontrolne
+  ostatnie) -- wyprowadzone wprost z `read_signal_breakout.v`/
+  `write_signal_breakout.v` w SDK Quartusa, ale nigdy nie przetestowane na
+  realnym transferze.
+- `defaultFPGAEdgeThreshold` w `phone.go` to wartosc startowa, nieskalibrowana
+  -- do tego wlasnie sluzy krok 1 z tej listy.
 
 ## Narzedzia
 

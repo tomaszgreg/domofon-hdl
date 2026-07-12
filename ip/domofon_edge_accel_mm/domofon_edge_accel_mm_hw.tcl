@@ -1,18 +1,21 @@
 package require -exact qsys 26.1
 
-set ::domofon_edge_accel_ip_dir [file dirname [info script]]
+if {[info exists ::env(DOMOFON_HDL_ROOT)] && [string length $::env(DOMOFON_HDL_ROOT)] > 0} {
+  set ::domofon_edge_accel_hdl_root $::env(DOMOFON_HDL_ROOT)
+} else {
+  set ::domofon_edge_accel_hdl_root "/home/togr/domofon/hdl"
+}
 
 set_module_property NAME domofon_edge_accel_mm
 set_module_property DISPLAY_NAME "Domofon Edge Accelerator MM"
 set_module_property DESCRIPTION "Avalon-MM/Avalon-ST wrapper for domofon image pre-processing"
-set_module_property VERSION 0.1
+set_module_property VERSION 0.2
 set_module_property GROUP "Domofon"
 set_module_property AUTHOR "domofon"
 set_module_property INTERNAL false
 set_module_property OPAQUE_ADDRESS_MAP false
 set_module_property INSTANTIATE_IN_SYSTEM_MODULE true
 set_module_property EDITABLE true
-set_module_property ANALYZE_HDL true
 set_module_property SUPPORTED_DEVICE_FAMILIES {"Agilex 5"}
 
 add_parameter MAX_WIDTH INTEGER 2048
@@ -29,7 +32,7 @@ set_fileset_property sim_verilog TOP_LEVEL domofon_edge_accel_mm
 set_fileset_property sim_verilog ENABLE_RELATIVE_INCLUDE_PATHS false
 
 proc domofon_edge_accel_add_files {entity_name} {
-  set rtl_dir [file join $::domofon_edge_accel_ip_dir .. .. rtl]
+  set rtl_dir [file join $::domofon_edge_accel_hdl_root rtl]
   add_fileset_file preproc_pkg.sv SYSTEM_VERILOG PATH [file join $rtl_dir preproc_pkg.sv]
   add_fileset_file domofon_pixel_core.sv SYSTEM_VERILOG PATH [file join $rtl_dir domofon_pixel_core.sv]
   add_fileset_file domofon_edge_stream_wrapper.sv SYSTEM_VERILOG PATH [file join $rtl_dir domofon_edge_stream_wrapper.sv]
@@ -88,6 +91,7 @@ add_interface_port edge_out ast_edge_startofpacket startofpacket Output 1
 add_interface_port edge_out ast_edge_endofpacket endofpacket Output 1
 
 add_interface irq interrupt sender
+set_interface_property irq ENABLED false
 set_interface_property irq associatedAddressablePoint csr
 set_interface_property irq associatedClock clk
 set_interface_property irq associatedReset reset

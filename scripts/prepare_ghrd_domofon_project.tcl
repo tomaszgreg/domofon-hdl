@@ -78,7 +78,7 @@ if {[file exists $source_qsys]} {
 cd $ghrd_dir
 project_open golden_top -revision golden_top
 
-set ip_paths "custom_ip/f2sdram_adapter;custom_ip/**/*;$hdl_dir/ip/domofon_edge_accel_mm;$hdl_dir/ip/domofon_irq_vector_mapper;$hdl_dir/ip/**/*;$hdl_dir/build/platform;$hdl_dir/build/platform/**/*"
+set ip_paths "custom_ip/f2sdram_adapter;custom_ip/**/*;$hdl_dir/ip/domofon_edge_accel_mm;$hdl_dir/ip/**/*;$hdl_dir/build/platform;$hdl_dir/build/platform/**/*"
 domofon_set_assignment_once PROJECT_IP_SEARCH_PATHS $ip_paths
 domofon_set_assignment_once IP_SEARCH_PATHS $ip_paths
 
@@ -93,7 +93,6 @@ foreach rtl_file {
   rtl/domofon_pixel_core.sv
   rtl/domofon_edge_stream_wrapper.sv
   rtl/domofon_edge_accel_mm.sv
-  rtl/domofon_irq_vector_mapper.sv
 } {
   domofon_set_assignment_once SYSTEMVERILOG_FILE [file join $hdl_dir $rtl_file]
 }

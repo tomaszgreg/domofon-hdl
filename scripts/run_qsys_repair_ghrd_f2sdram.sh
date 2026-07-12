@@ -8,7 +8,7 @@ quartus_root="${QUARTUS_ROOT:-/home/togr/altera_pro/26.1}"
 qsys_script="${quartus_root}/qsys/bin/qsys-script"
 project="${ghrd_dir}/golden_top.qpf"
 
-search_path="${ghrd_dir}/custom_ip/f2sdram_adapter,${hdl_root}/ip/domofon_edge_accel_mm,${hdl_root}/ip/domofon_irq_vector_mapper,${hdl_root}/build/platform,$"
+search_path="${ghrd_dir}/custom_ip/f2sdram_adapter,${hdl_root}/ip/domofon_edge_accel_mm,${hdl_root}/build/platform,$"
 
 "${qsys_script}" \
   --quartus-project="${project}" \

@@ -11,33 +11,53 @@ proc domofon_optional {name default_value} {
   return $value
 }
 
+proc domofon_connection_exists {from_if to_if} {
+  if {[catch {get_connections $from_if} existing]} {
+    return 0
+  }
+  return [expr {[lsearch -exact $existing "${from_if}/${to_if}"] >= 0}]
+}
+
 proc domofon_try_add_connection {from_if to_if} {
+  set conn "${from_if}/${to_if}"
+  if {[domofon_connection_exists $from_if $to_if]} {
+    send_message info "connection already present $conn"
+    return $conn
+  }
   if {[catch {add_connection $from_if $to_if} err]} {
-    send_message info "skip connection ${from_if}/${to_if}: $err"
+    send_message info "skip connection ${conn}: $err"
     return ""
   }
-  return "${from_if}/${to_if}"
+  return $conn
 }
 
 proc domofon_try_remove_connection {from_if to_if} {
   set conn "${from_if}/${to_if}"
-  if {![catch {remove_connection $conn}]} {
-    send_message info "removed connection $conn"
+  if {![domofon_connection_exists $from_if $to_if]} {
+    send_message info "skip removing missing connection $conn"
     return
   }
-  send_message info "skip removing missing connection $conn"
+  if {[catch {remove_connection $conn}]} {
+    send_message info "skip removing missing connection $conn"
+    return
+  }
+  send_message info "removed connection $conn"
 }
 
-proc domofon_recreate_irq_mapper {} {
-  foreach {receiver sender} {
-    subsys_hps.f2h_irq0_in subsys_periph.button_pio_irq
-    subsys_hps.f2h_irq0_in subsys_periph.dipsw_pio_irq
-    subsys_hps.f2h_irq0_in domofon_dma.dma_read_irq
-    subsys_hps.f2h_irq0_in domofon_dma.dma_write_irq
-  } {
-    domofon_try_remove_connection $receiver $sender
-  }
-
+proc domofon_wire_direct_irqs {} {
+  # A previous design combined these four sources into one pre-packed
+  # 32-bit vector via a custom domofon_irq_mapper IP and connected that
+  # single "sender" into subsys_hps.f2h_irq0_in. Quartus always inserts its
+  # own altera_irq_mapper for any connection into this native HPS interrupt
+  # receiver, and that auto-inserted mapper only accepts a single request
+  # bit per sender, positioned via the irqNumber connection parameter -- it
+  # does not pass a pre-packed wide sender through unchanged. In the
+  # generated netlist the auto mapper's receiver0 port ended up 1 bit wide,
+  # silently dropping 3 of the 4 interrupts (only bit 0 of the custom
+  # vector ever reached the HPS). Connecting each source directly with its
+  # own irqNumber lets Quartus's native fabric build the combined vector
+  # correctly instead, matching the bit positions the custom RTL used
+  # (button=1, dipsw=0, dma_read=2, dma_write=3).
   if {[lsearch -exact [get_instances] domofon_irq_mapper] >= 0} {
     foreach {receiver sender} {
       domofon_irq_mapper.receiver0 subsys_periph.button_pio_irq
@@ -54,15 +74,17 @@ proc domofon_recreate_irq_mapper {} {
     remove_instance domofon_irq_mapper
   }
 
-  add_instance domofon_irq_mapper domofon_irq_vector_mapper 0.5
-
-  domofon_try_add_connection clk_100.out_clk domofon_irq_mapper.clk
-  domofon_try_add_connection rst_in.out_reset domofon_irq_mapper.reset
-  domofon_try_add_connection domofon_irq_mapper.receiver0 subsys_periph.button_pio_irq
-  domofon_try_add_connection domofon_irq_mapper.receiver1 subsys_periph.dipsw_pio_irq
-  domofon_try_add_connection domofon_irq_mapper.receiver2 domofon_dma.dma_read_irq
-  domofon_try_add_connection domofon_irq_mapper.receiver3 domofon_dma.dma_write_irq
-  domofon_try_add_connection subsys_hps.f2h_irq0_in domofon_irq_mapper.sender
+  foreach {sender number} {
+    subsys_periph.button_pio_irq 1
+    subsys_periph.dipsw_pio_irq  0
+    domofon_dma.dma_read_irq     2
+    domofon_dma.dma_write_irq    3
+  } {
+    set conn [domofon_try_add_connection subsys_hps.f2h_irq0_in $sender]
+    if {[string compare $conn ""] != 0} {
+      set_connection_parameter_value $conn irqNumber $number
+    }
+  }
 }
 
 proc domofon_set_xml_entry_value {block key value} {
@@ -192,61 +214,6 @@ proc domofon_patch_interface_entry {path iface key value label} {
   }
 }
 
-proc domofon_remove_irq_number_parameter {path start_if end_if label} {
-  set fh [open $path r]
-  set data [read $fh]
-  close $fh
-
-  set open_token "<altera:connection altera:kind=\"interrupt\" altera:version=\"26.1\" altera:start=\"${start_if}\" altera:end=\"${end_if}\">"
-  set updated $data
-  set pos 0
-  set patched 0
-  while {1} {
-    set start [string first $open_token $updated $pos]
-    if {$start < 0} {
-      break
-    }
-    set close [string first "</altera:connection>" $updated $start]
-    if {$close < 0} {
-      break
-    }
-    set close [expr {$close + [string length "</altera:connection>"] - 1}]
-    set block [string range $updated $start $close]
-    set parameter_start [string first "<altera:connection_parameter altera:parameter_name=\"irqNumber\"" $block]
-    if {$parameter_start >= 0} {
-      set parameter_end [string first "</altera:connection_parameter>" $block $parameter_start]
-      if {$parameter_end >= 0} {
-        set parameter_end [expr {$parameter_end + [string length "</altera:connection_parameter>"] - 1}]
-        set next_index [expr {$parameter_end + 1}]
-        set block_len [string length $block]
-        if {$next_index < $block_len} {
-          set next_char [string index $block $next_index]
-        } else {
-          set next_char ""
-        }
-        if {[string compare $next_char "\n"] == 0} {
-          incr parameter_end
-        }
-        set new_block [string replace $block $parameter_start $parameter_end ""]
-        set updated [string replace $updated $start $close $new_block]
-        set pos [expr {$start + [string length $new_block]}]
-        incr patched
-        continue
-      }
-    }
-    set pos [expr {$close + 1}]
-  }
-
-  if {$patched > 0} {
-    set fh [open $path w]
-    puts -nonewline $fh $updated
-    close $fh
-    send_message info "Removed irqNumber parameter from $label"
-  } else {
-    send_message warning "No irqNumber parameter removed from $label"
-  }
-}
-
 set ghrd_dir [domofon_optional domofon_ghrd_dir "/home/togr/domofon/GHRD"]
 
 set hps_qsys [file join $ghrd_dir hps_subsys hps_subsys.qsys]
@@ -288,7 +255,15 @@ load_system $top_qsys
 
 domofon_try_add_connection clk_100.out_clk subsys_hps.f2sdram_adapter_clk
 domofon_try_add_connection rst_in.out_reset subsys_hps.f2sdram_adapter_rst
-domofon_recreate_irq_mapper
+
+# ext_hps_f2sdram_master (address-span-extender feeding domofon_dma's mSGDMA
+# masters) was wired up to its windowed_slave side but its own expanded_master
+# output was never connected further -- it needs to reach the f2sdram_adapter
+# so the DMA engines can actually read/write HPS DDR memory, instead of just
+# dead-ending inside the fabric.
+domofon_try_add_connection ext_hps_f2sdram_master.expanded_master subsys_hps.f2sdram_adapter_axi4_sub
+
+domofon_wire_direct_irqs
 
 sync_sysinfo_parameters
 save_system
@@ -296,8 +271,3 @@ domofon_patch_irq_metadata $top_qsys {
   {f2h_irq0_in fpga2hps_clk fpga2hps_rst}
   {f2h_irq1_in fpga2hps_clk fpga2hps_rst}
 } "qsys_top subsys_hps f2h"
-domofon_remove_irq_number_parameter $top_qsys subsys_hps.f2h_irq0_in domofon_irq_mapper.sender "domofon_irq_mapper.sender to subsys_hps.f2h_irq0_in"
-domofon_remove_irq_number_parameter $top_qsys domofon_irq_mapper.receiver0 subsys_periph.button_pio_irq "subsys_periph.button_pio_irq to domofon_irq_mapper.receiver0"
-domofon_remove_irq_number_parameter $top_qsys domofon_irq_mapper.receiver1 subsys_periph.dipsw_pio_irq "subsys_periph.dipsw_pio_irq to domofon_irq_mapper.receiver1"
-domofon_remove_irq_number_parameter $top_qsys domofon_irq_mapper.receiver2 domofon_dma.dma_read_irq "domofon_dma.dma_read_irq to domofon_irq_mapper.receiver2"
-domofon_remove_irq_number_parameter $top_qsys domofon_irq_mapper.receiver3 domofon_dma.dma_write_irq "domofon_dma.dma_write_irq to domofon_irq_mapper.receiver3"
