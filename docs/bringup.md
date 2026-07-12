@@ -212,6 +212,29 @@ Wynik:
 build/platform/domofon_dma_subsystem.qsys
 ```
 
+Domyslnie subsystem wlacza programowalne bursty mSGDMA bez zmiany formatu pikseli:
+
+```text
+DOMOFON_DMA_BURST_ENABLE=1
+DOMOFON_DMA_MAX_BURST_COUNT=16
+DOMOFON_DMA_PROGRAMMABLE_BURST_ENABLE=1
+DOMOFON_DMA_READ_DATA_WIDTH=32
+DOMOFON_DMA_WRITE_DATA_WIDTH=8
+```
+
+Przy takim bitstreamie userspace moze zmieniac burst count w deskryptorach bez
+ponownej kompilacji Quartusa, np. `--fpga-read-burst 16 --fpga-write-burst 16`
+w `intercom-server` albo `-read-burst 16 -write-burst 16` w `dmatest`. Wartosc
+0 zostawia pola burst count wyzerowane i jest kompatybilna ze starym
+bitstreamem.
+
+Do ostroznych testow szerokosci magistrali nadal mozna nadpisac parametry
+srodowiskowe, np. najpierw tylko:
+
+```bash
+DOMOFON_DMA_READ_DATA_WIDTH=64 bash scripts/run_qsys_dma_subsystem.sh
+```
+
 Do finalnego HPS/GHRD trzeba podlaczyc:
 
 - `dma_read_csr`, `dma_read_descriptor`, `dma_write_csr`,

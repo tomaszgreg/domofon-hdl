@@ -14,6 +14,22 @@ set repo_dir [pwd]
 set system_name domofon_dma_subsystem
 set output_dir [file join $repo_dir build platform]
 
+proc domofon_env_int {name default} {
+  if {[info exists ::env($name)] && [string compare $::env($name) ""] != 0} {
+    if {![string is integer -strict $::env($name)]} {
+      error "$name must be an integer, got '$::env($name)'"
+    }
+    return $::env($name)
+  }
+  return $default
+}
+
+set dma_burst_enable [domofon_env_int DOMOFON_DMA_BURST_ENABLE 1]
+set dma_max_burst_count [domofon_env_int DOMOFON_DMA_MAX_BURST_COUNT 16]
+set dma_programmable_burst_enable [domofon_env_int DOMOFON_DMA_PROGRAMMABLE_BURST_ENABLE 1]
+set dma_read_data_width [domofon_env_int DOMOFON_DMA_READ_DATA_WIDTH 32]
+set dma_write_data_width [domofon_env_int DOMOFON_DMA_WRITE_DATA_WIDTH 8]
+
 file mkdir $output_dir
 cd $output_dir
 
@@ -106,15 +122,15 @@ proc add_domofon_edge_accel_component {} {
   save_instantiation
 }
 
-proc configure_msgdma_common {inst mode data_width max_byte} {
+proc configure_msgdma_common {inst mode data_width max_byte burst_enable max_burst_count programmable_burst_enable} {
   set_instance_parameter_value $inst MODE $mode
   set_instance_parameter_value $inst DATA_WIDTH $data_width
   set_instance_parameter_value $inst USE_FIX_ADDRESS_WIDTH 1
   set_instance_parameter_value $inst FIX_ADDRESS_WIDTH 38
   set_instance_parameter_value $inst MAX_BYTE $max_byte
   set_instance_parameter_value $inst TRANSFER_TYPE {Unaligned Accesses}
-  set_instance_parameter_value $inst BURST_ENABLE 0
-  set_instance_parameter_value $inst MAX_BURST_COUNT 16
+  set_instance_parameter_value $inst BURST_ENABLE $burst_enable
+  set_instance_parameter_value $inst MAX_BURST_COUNT $max_burst_count
   set_instance_parameter_value $inst BURST_WRAPPING_SUPPORT 0
   set_instance_parameter_value $inst DATA_FIFO_DEPTH 128
   set_instance_parameter_value $inst DESCRIPTOR_FIFO_DEPTH 128
@@ -126,6 +142,7 @@ proc configure_msgdma_common {inst mode data_width max_byte} {
   set_instance_parameter_value $inst PACKET_ENABLE 1
   set_instance_parameter_value $inst PREFETCHER_ENABLE 0
   set_instance_parameter_value $inst PREFETCHER_DATA_WIDTH 32
+  set_instance_parameter_value $inst PROGRAMMABLE_BURST_ENABLE $programmable_burst_enable
   set_instance_parameter_value $inst RESPONSE_PORT 2
   set_instance_parameter_value $inst STRIDE_ENABLE 0
   set_instance_parameter_value $inst MAX_STRIDE 1
@@ -146,10 +163,10 @@ set_instance_parameter_value reset USE_RESET_REQUEST 0
 add_domofon_edge_accel_component
 
 add_instance dma_read altera_msgdma
-configure_msgdma_common dma_read 1 32 16777216
+configure_msgdma_common dma_read 1 $dma_read_data_width 16777216 $dma_burst_enable $dma_max_burst_count $dma_programmable_burst_enable
 
 add_instance dma_write altera_msgdma
-configure_msgdma_common dma_write 2 8 4194304
+configure_msgdma_common dma_write 2 $dma_write_data_width 4194304 $dma_burst_enable $dma_max_burst_count $dma_programmable_burst_enable
 
 add_connection clk.out_clk reset.clk
 add_connection clk.out_clk accel.clk
