@@ -34,7 +34,7 @@ if ! command -v qsys-script >/dev/null 2>&1; then
 fi
 
 hdl_root="$(pwd -P)"
-search_path="$hdl_root/build/platform,$hdl_root/ip,$hdl_root/ip/domofon_edge_accel_mm,$"
+search_path="/home/togr/domofon/GHRD/custom_ip/f2sdram_adapter,$hdl_root/build/platform,$hdl_root/ip,$hdl_root/ip/domofon_edge_accel_mm,$"
 
 qsys_args=(
   "--system-file=$parent_qsys"
