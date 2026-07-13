@@ -27,7 +27,19 @@ proc domofon_env_int {name default} {
 set dma_burst_enable [domofon_env_int DOMOFON_DMA_BURST_ENABLE 1]
 set dma_max_burst_count [domofon_env_int DOMOFON_DMA_MAX_BURST_COUNT 16]
 set dma_programmable_burst_enable [domofon_env_int DOMOFON_DMA_PROGRAMMABLE_BURST_ENABLE 1]
-set dma_read_data_width [domofon_env_int DOMOFON_DMA_READ_DATA_WIDTH 32]
+# 256, not 32: matches the F2SDRAM/AXI4 bridge's native width
+# (subsys_hps.f2sdram_adapter_axi4_sub, datawidth=256 per qsys_top's
+# address map). At 32 bits, every dma_read beat only moved 4 bytes but
+# still paid what measured out to a full, non-bursted round trip through
+# the bridge (~30 cycles/beat @ the confirmed-100MHz clk_100, TimeQuest
+# setup slack +1.4ns/0 failing endpoints -- so not a clocking problem
+# either): a FullHD frame (8.3MB) took ~623-680ms regardless of the
+# mSGDMA's own BURST_ENABLE/MAX_BURST_COUNT, consistent with the
+# width-mismatched leg of the bridge not coalescing narrow beats into
+# wide ones. Requires accel.pixels_in's ast_in_empty port (added
+# alongside this) so Platform Designer's width adapter has a defined
+# last-beat semantics to convert from.
+set dma_read_data_width [domofon_env_int DOMOFON_DMA_READ_DATA_WIDTH 256]
 set dma_write_data_width [domofon_env_int DOMOFON_DMA_WRITE_DATA_WIDTH 8]
 
 file mkdir $output_dir
@@ -102,6 +114,14 @@ proc add_domofon_edge_accel_component {} {
   add_instantiation_interface_port pixels_in ast_in_data data 32 STD_LOGIC_VECTOR Input
   add_instantiation_interface_port pixels_in ast_in_startofpacket startofpacket 1 STD_LOGIC Input
   add_instantiation_interface_port pixels_in ast_in_endofpacket endofpacket 1 STD_LOGIC Input
+  # 2 bits = ceil(log2(symbolsPerBeat=4)). Needed so Platform Designer's
+  # avalon_st_adapter can convert from a wider dma_read.st_source (which
+  # gets an "empty" port once DATA_WIDTH > 32) down to this fixed 32-bit
+  # interface -- without it, generation fails with "input interface uses
+  # the empty signal, output interface does not" (hit and confirmed while
+  # widening dma_read to 256 bits). Wired straight through to
+  # domofon_edge_accel_mm.sv's ast_in_empty, which never reads it.
+  add_instantiation_interface_port pixels_in ast_in_empty empty 2 STD_LOGIC_VECTOR Input
 
   add_instantiation_interface edge_out avalon_streaming OUTPUT
   set_instantiation_interface_parameter_value edge_out associatedClock clk

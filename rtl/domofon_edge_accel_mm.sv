@@ -18,6 +18,14 @@ module domofon_edge_accel_mm #(
   input  logic [31:0] ast_in_data,
   input  logic        ast_in_startofpacket,
   input  logic        ast_in_endofpacket,
+  // Required only so Platform Designer's width adapter can convert a wider
+  // dma_read.st_source (which has "empty" once its DATA_WIDTH exceeds
+  // symbolsPerBeat*8 here) down to this interface's fixed 32-bit/1-pixel
+  // beats -- see create_dma_subsystem.tcl. Every frame width/height this
+  // driver is configured for makes width*height*4 a multiple of the widest
+  // dma_read beat in bytes, so the last beat is never partial in practice;
+  // deliberately unused below.
+  input  logic [1:0]  ast_in_empty,
 
   output logic        ast_edge_valid,
   input  logic        ast_edge_ready,

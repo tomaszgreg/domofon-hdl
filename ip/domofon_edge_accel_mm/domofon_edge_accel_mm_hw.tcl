@@ -77,6 +77,7 @@ add_interface_port pixels_in ast_in_ready ready Output 1
 add_interface_port pixels_in ast_in_data data Input 32
 add_interface_port pixels_in ast_in_startofpacket startofpacket Input 1
 add_interface_port pixels_in ast_in_endofpacket endofpacket Input 1
+add_interface_port pixels_in ast_in_empty empty Input 2
 
 add_interface edge_out avalon_streaming source
 set_interface_property edge_out associatedClock clk
