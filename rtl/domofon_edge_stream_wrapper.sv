@@ -53,7 +53,36 @@ module domofon_edge_stream_wrapper #(
   logic [2:0] pack_count;
   logic       pack_sop_pending;
 
-  assign in_ready = ((!edge_valid) || edge_ready) && core_ready;
+  // edge_out is a 1-bit-per-pixel bitmap (8x smaller than the input stream)
+  // that used to gate pixel intake directly through edge_ready: in_ready
+  // depended on the downstream (dma_write, through two width adapters and
+  // the F2SDRAM bridge) accepting *this* packed byte before the next batch
+  // of 8 pixels could even be accepted. core_ready is hardwired below (see
+  // domofon_pixel_core) -- the core has no need to stall -- so that
+  // coupling only existed to avoid overrunning the AST output register.
+  // Replaced with a full-frame-sized BRAM FIFO: pixel intake now runs
+  // unthrottled (in_ready = core_ready, i.e. always 1) and the tiny edge
+  // stream drains from the FIFO independently, at whatever pace the write
+  // side manages, without stalling the 32x-larger read/compute pipeline.
+  // Sized for one full 1920x1080 bitmap (259200 bytes) plus margin.
+  localparam int EDGE_FIFO_DEPTH = 262144;
+  localparam int EDGE_FIFO_AW    = $clog2(EDGE_FIFO_DEPTH);
+
+  logic [9:0] efifo_mem [0:EDGE_FIFO_DEPTH-1];
+  logic [EDGE_FIFO_AW-1:0] efifo_wr_ptr, efifo_rd_ptr;
+  logic [EDGE_FIFO_AW:0]   efifo_count;
+  logic efifo_full, efifo_empty;
+  logic efifo_push, efifo_rd_en;
+  logic [9:0] efifo_din;
+
+  logic byte_complete;
+  logic [7:0] byte_data;
+  logic byte_eop;
+
+  assign efifo_full  = (efifo_count >= EDGE_FIFO_DEPTH);
+  assign efifo_empty = (efifo_count == 0);
+
+  assign in_ready = core_ready;
   assign accept_pixel = in_valid && in_ready;
 
   domofon_pixel_core #(
@@ -95,24 +124,22 @@ module domofon_edge_stream_wrapper #(
     .light_sum(light_sum)
   );
 
+  // Producer: pack 8 edge flags into a byte, push completed bytes (or a
+  // final partial byte at frame_done) into the FIFO instead of driving the
+  // AST output registers directly. Pixel intake (in_ready, above) no
+  // longer depends on this in any way.
   always_ff @(posedge clk) begin
     if (!rst_n) begin
-      edge_valid <= 1'b0;
-      edge_data <= '0;
-      edge_startofpacket <= 1'b0;
-      edge_endofpacket <= 1'b0;
       frame_done <= 1'b0;
       pack_data <= '0;
       pack_count <= '0;
       pack_sop_pending <= 1'b1;
+      byte_complete <= 1'b0;
+      byte_data <= '0;
+      byte_eop <= 1'b0;
     end else begin
       frame_done <= 1'b0;
-
-      if (edge_valid && edge_ready) begin
-        edge_valid <= 1'b0;
-        edge_startofpacket <= 1'b0;
-        edge_endofpacket <= 1'b0;
-      end
+      byte_complete <= 1'b0;
 
       if (accept_pixel && in_startofpacket) begin
         pack_data <= '0;
@@ -124,18 +151,16 @@ module domofon_edge_stream_wrapper #(
         pack_data[pack_count] <= core_edge_flag;
 
         if (pack_count == 3'd7) begin
-          edge_valid <= 1'b1;
-          edge_data <= {core_edge_flag, pack_data[6:0]};
-          edge_startofpacket <= pack_sop_pending;
-          edge_endofpacket <= core_frame_done;
+          byte_complete <= 1'b1;
+          byte_data <= {core_edge_flag, pack_data[6:0]};
+          byte_eop <= core_frame_done;
           pack_sop_pending <= 1'b0;
           pack_data <= '0;
           pack_count <= '0;
         end else if (core_frame_done) begin
-          edge_valid <= 1'b1;
-          edge_data <= pack_data | ((core_edge_flag ? 8'h01 : 8'h00) << pack_count);
-          edge_startofpacket <= pack_sop_pending;
-          edge_endofpacket <= 1'b1;
+          byte_complete <= 1'b1;
+          byte_data <= pack_data | ((core_edge_flag ? 8'h01 : 8'h00) << pack_count);
+          byte_eop <= 1'b1;
           pack_sop_pending <= 1'b0;
           pack_data <= '0;
           pack_count <= '0;
@@ -143,10 +168,9 @@ module domofon_edge_stream_wrapper #(
           pack_count <= pack_count + 3'd1;
         end
       end else if (core_frame_done && pack_count != 3'd0) begin
-        edge_valid <= 1'b1;
-        edge_data <= pack_data;
-        edge_startofpacket <= pack_sop_pending;
-        edge_endofpacket <= 1'b1;
+        byte_complete <= 1'b1;
+        byte_data <= pack_data;
+        byte_eop <= 1'b1;
         pack_sop_pending <= 1'b0;
         pack_data <= '0;
         pack_count <= '0;
@@ -155,6 +179,64 @@ module domofon_edge_stream_wrapper #(
       if (core_frame_done) begin
         frame_done <= 1'b1;
       end
+    end
+  end
+
+  // byte_complete/byte_data/byte_eop are registered one cycle behind the
+  // pack_sop_pending update above, so latch the sop flag that was pending
+  // *when this byte was formed*, not the (already-cleared) current value.
+  logic byte_sop;
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      byte_sop <= 1'b0;
+    end else begin
+      byte_sop <= pack_sop_pending;
+    end
+  end
+
+  assign efifo_push = byte_complete && !efifo_full;
+  assign efifo_din  = {byte_eop, byte_sop, byte_data};
+
+  // Consumer: standard Avalon-ST FIFO read side, fully independent of the
+  // producer/pixel-intake timing. The memory read is captured directly
+  // into the edge_* output registers within a single always_ff (address
+  // valid this cycle, data lands in the register next cycle) -- the
+  // canonical synchronous-read-port pattern Quartus infers as M20K BRAM.
+  // (An earlier version used a combinational `assign dout = mem[rd_ptr]`,
+  // which for a 262144-deep array would not infer BRAM and would instead
+  // try to build ~2.5Mbit of LUTRAM/registers -- fixed before synthesis.)
+  assign efifo_rd_en = !efifo_empty && (!edge_valid || edge_ready);
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      efifo_wr_ptr <= '0;
+      efifo_rd_ptr <= '0;
+      efifo_count  <= '0;
+      edge_valid <= 1'b0;
+      edge_data <= '0;
+      edge_startofpacket <= 1'b0;
+      edge_endofpacket <= 1'b0;
+    end else begin
+      if (efifo_push) begin
+        efifo_mem[efifo_wr_ptr] <= efifo_din;
+        efifo_wr_ptr <= efifo_wr_ptr + 1'b1;
+      end
+
+      if (efifo_rd_en) begin
+        edge_valid <= 1'b1;
+        {edge_endofpacket, edge_startofpacket, edge_data} <= efifo_mem[efifo_rd_ptr];
+        efifo_rd_ptr <= efifo_rd_ptr + 1'b1;
+      end else if (edge_valid && edge_ready) begin
+        edge_valid <= 1'b0;
+        edge_startofpacket <= 1'b0;
+        edge_endofpacket <= 1'b0;
+      end
+
+      case ({efifo_push, efifo_rd_en})
+        2'b10:   efifo_count <= efifo_count + 1'b1;
+        2'b01:   efifo_count <= efifo_count - 1'b1;
+        default: efifo_count <= efifo_count;
+      endcase
     end
   end
 endmodule

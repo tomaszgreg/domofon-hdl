@@ -40,7 +40,18 @@ set dma_programmable_burst_enable [domofon_env_int DOMOFON_DMA_PROGRAMMABLE_BURS
 # alongside this) so Platform Designer's width adapter has a defined
 # last-beat semantics to convert from.
 set dma_read_data_width [domofon_env_int DOMOFON_DMA_READ_DATA_WIDTH 256]
-set dma_write_data_width [domofon_env_int DOMOFON_DMA_WRITE_DATA_WIDTH 8]
+# Widening dma_read alone (above) measured ZERO throughput change --
+# because domofon_edge_stream_wrapper.sv's flow control couples input
+# acceptance to output readiness:
+#   assign in_ready = ((!edge_valid) || edge_ready) && core_ready;
+# accel.edge_out never stalls (backpressure only comes from dma_write), so
+# whatever the write side's per-beat cost is, it throttles the WHOLE
+# pipeline including the read side. At the old DATA_WIDTH=8, a FullHD edge
+# map (259200 bytes) needs 259200 write beats -- coincidentally the exact
+# same beat count the widened 256-bit read side needs for the 8.3MB input
+# (259200 too), so the write side was very plausibly the dominant or
+# co-dominant bottleneck the whole time, unaffected by only widening read.
+set dma_write_data_width [domofon_env_int DOMOFON_DMA_WRITE_DATA_WIDTH 256]
 
 file mkdir $output_dir
 cd $output_dir
@@ -196,8 +207,24 @@ add_connection reset.out_reset accel.reset
 add_connection reset.out_reset dma_read.reset_n
 add_connection reset.out_reset dma_write.reset_n
 
-add_connection dma_read.st_source accel.pixels_in
-add_connection accel.edge_out dma_write.st_sink
+# DOMOFON_DMA_BYPASS_ACCEL=1: wire dma_read.st_source directly to
+# dma_write.st_sink, skipping accel entirely, to isolate whether the
+# ~623ms/FullHD-frame cost is the DMA/F2SDRAM path itself or something in
+# domofon_edge_accel_mm. Both sides are the same 256-bit width (see
+# dma_read_data_width/dma_write_data_width above), so this is a direct
+# connection with no width adapter in between -- as close to "raw DMA
+# round trip through this exact fabric path" as this topology allows
+# without physically removing accel from the system. TEMPORARY/diagnostic
+# only: accel's pixels_in/edge_out ports are left unconnected in this mode
+# (Platform Designer tolerates an unused exported interface), so accel's
+# own CSR/status registers stay readable but frozen at whatever RESET left
+# them -- expected and fine for this test.
+if {[domofon_env_int DOMOFON_DMA_BYPASS_ACCEL 0]} {
+  add_connection dma_read.st_source dma_write.st_sink
+} else {
+  add_connection dma_read.st_source accel.pixels_in
+  add_connection accel.edge_out dma_write.st_sink
+}
 
 set_interface_property clk EXPORT_OF clk.in_clk
 set_interface_property reset EXPORT_OF reset.in_reset

@@ -59,7 +59,29 @@ module domofon_edge_accel_mm #(
   localparam logic [5:0] ADDR_LIGHT_COUNT    = 6'h16;
   localparam logic [5:0] ADDR_LIGHT_SUM_LO   = 6'h18;
   localparam logic [5:0] ADDR_LIGHT_SUM_HI   = 6'h19;
+  // Diagnostic only: free-running counter of clk cycles since reset,
+  // completely independent of control_enable/frame state. Two HPS-side
+  // reads separated by a known wall-clock delay give the true clk
+  // frequency directly (delta_counter / delta_seconds), without trusting
+  // TimeQuest (which only proves the netlist WOULD meet timing if the
+  // clock really is what Quartus was told to assume) or the Terasic
+  // documentation's claimed default oscillator frequency.
+  localparam logic [5:0] ADDR_CYCLE_COUNTER  = 6'h1a;
+  // Diagnostic only: isolate pure pixel-intake duration (dma_read feeding
+  // ast_in_*) from everything downstream (accel processing, edge_out,
+  // dma_write). FRAME_START_CYCLE latches cycle_counter on the first
+  // accepted pixel of a frame; LAST_PIXEL_CYCLE latches it on every
+  // accepted pixel, so its final value after the frame is the cycle the
+  // *last* pixel was accepted. (last-start)/clk_freq is how long dma_read
+  // alone took to deliver the frame, with zero accel/edge_out/dma_write
+  // involvement in that number.
+  localparam logic [5:0] ADDR_FRAME_START_CYCLE = 6'h1b;
+  localparam logic [5:0] ADDR_LAST_PIXEL_CYCLE  = 6'h1c;
   localparam int MAX_WIDTH_LIMIT = (MAX_WIDTH > 65535) ? 65535 : MAX_WIDTH;
+
+  logic [31:0] cycle_counter;
+  logic [31:0] frame_start_cycle;
+  logic [31:0] last_pixel_cycle;
 
   logic        control_enable;
   logic        control_irq_enable;
@@ -142,6 +164,28 @@ module domofon_edge_accel_mm #(
     .light_count(light_count),
     .light_sum(light_sum)
   );
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      cycle_counter <= 32'd0;
+    end else begin
+      cycle_counter <= cycle_counter + 32'd1;
+    end
+  end
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      frame_start_cycle <= 32'd0;
+      last_pixel_cycle <= 32'd0;
+    end else begin
+      if (frame_start_accept) begin
+        frame_start_cycle <= cycle_counter;
+      end
+      if (stream_in_valid && stream_in_ready) begin
+        last_pixel_cycle <= cycle_counter;
+      end
+    end
+  end
 
   always_ff @(posedge clk) begin
     if (!rst_n) begin
@@ -268,6 +312,9 @@ module domofon_edge_accel_mm #(
         ADDR_LIGHT_COUNT: avs_readdata = light_count;
         ADDR_LIGHT_SUM_LO: avs_readdata = light_sum[31:0];
         ADDR_LIGHT_SUM_HI: avs_readdata = light_sum[63:32];
+        ADDR_CYCLE_COUNTER: avs_readdata = cycle_counter;
+        ADDR_FRAME_START_CYCLE: avs_readdata = frame_start_cycle;
+        ADDR_LAST_PIXEL_CYCLE: avs_readdata = last_pixel_cycle;
         default: avs_readdata = 32'd0;
       endcase
     end
