@@ -30,6 +30,9 @@ tabeli sa podane jako offsety bajtowe widziane przez software.
 | `0x58` | `LIGHT_COUNT` | R | liczba pikseli ROI swiatla |
 | `0x60` | `LIGHT_SUM_LO` | R | suma jasnosci ROI, dolne bity |
 | `0x64` | `LIGHT_SUM_HI` | R | suma jasnosci ROI, gorne bity |
+| `0x68` | `CYCLE_COUNTER` | R | licznik cykli zegara `clk`, wolny, do pomiaru czasu na sprzecie |
+| `0x6c` | `FRAME_START_CYCLE` | R | wartosc `CYCLE_COUNTER` zatrzaśnięta na `frame_start_accept` |
+| `0x70` | `LAST_PIXEL_CYCLE` | R | wartosc `CYCLE_COUNTER` zatrzaśnięta na kazdym przyjętym pikselu |
 
 `enable` uzbraja akcelerator. Przetwarzanie faktycznie startuje na pierwszym
 zaakceptowanym `startofpacket` strumienia pikseli. `busy` jest ustawiane od SOP
@@ -72,3 +75,29 @@ raportowac czasy:
 - `phone_fpga_submit_ms`,
 - `phone_fpga_wait_ms`,
 - `phone_fpga_total_ms`.
+
+## LPDDR4B bring-up (PIO, poza `domofon_edge_accel_mm`)
+
+Osobny od powyzszego wrappera. Trzy `altera_avalon_pio` w `peripheral_subsys`
+(patrz `hdl/scripts/attach_lpddr4b_pios_to_peripheral_subsys.tcl`),
+sterujace `domofon_lpddr4b_bringup_master` (`hdl/rtl/domofon_lpddr4b_bringup_master.sv`)
+podlaczonym do `emif_io96b_lpddr4` przez natywny AXI4 (patrz
+`hdl/scripts/create_lpddr4b_subsys.tcl`). Adresy sa lokalne wobec
+`peripheral_subsys` (przez `pb_cpu_0`, ten sam most co `led_pio`/`dipsw_pio`/
+`button_pio` na `0x10060`-`0x10080`) — zweryfikowane na sprzecie jako
+`h2f_lw_fizyczny_bazowy (0x20000000) + adres_lokalny` (potwierdzone przez
+`domofon-fpga-regs@20020000` w drzewie urzadzen, ktore pokrywa
+`domofon_edge_accel_mm`'owe `0x20000`-`0x20500`). **Brak wezla UIO/device-tree
+dla tych trzech PIO** — dostep tylko przez `/dev/mem` (patrz
+`prototyp/cmd/lpddr4btest`), nie przez `/dev/uio0`.
+
+| Adres lokalny | Nazwa | Kierunek | Opis |
+| --- | --- | --- | --- |
+| `0x10090` | `LPDDR4B_CTRL_PIO` | W (1 bit) | Zbocze narastajace uruchamia nowy przebieg testu zapis/odczyt w `domofon_lpddr4b_bringup_master` |
+| `0x100a0` | `LPDDR4B_STATUS_PIO` | R (4 bity) | bit0 `cal_ready` (= `s0_axi4_ctrl_ready_reset_n`, synchronizowany), bit1 `test_done`, bit2 `test_pass`, bit3 nieuzywany |
+| `0x100b0` | `LPDDR4B_MISMATCH_PIO` | R (32 bity) | Liczba niezgodnosci z ostatniego przebiegu testu; wazna dopiero po `test_done=1` |
+
+Test wewnetrzny (`domofon_lpddr4b_bringup_master`): 64 sekwencyjne
+pojedyncze-beat zapisy (256-bit/32-bajtowe slowa, wzorzec zalezny od
+indeksu), potem 64 odczyty z porownaniem. Zweryfikowane na sprzecie
+2026-07-14: `cal_ready=1`, `test_pass=1`, `mismatch_count=0`.
