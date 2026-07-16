@@ -12,7 +12,7 @@ the sole purpose of programming logic devices manufactured by
 Altera and sold by Altera or its authorized distributors.-->
 <ipxact:component xmlns:altera="http://www.altera.com/XMLSchema/IPXact2014/extensions" xmlns:ipxact="http://www.accellera.org/XMLSchema/IPXACT/1685-2014">
   <ipxact:vendor>Altera</ipxact:vendor>
-  <ipxact:library>domofon_lpddr4b_iopll</ipxact:library>
+  <ipxact:library>EMIF_Qsys_iopll_0</ipxact:library>
   <ipxact:name>iopll_0</ipxact:name>
   <ipxact:version>21.1.0</ipxact:version>
   <ipxact:busInterfaces>
@@ -356,7 +356,7 @@ Altera and sold by Altera or its authorized distributors.-->
   <ipxact:vendorExtensions>
     <altera:entity_info>
       <ipxact:vendor>Altera</ipxact:vendor>
-      <ipxact:library>domofon_lpddr4b_iopll</ipxact:library>
+      <ipxact:library>EMIF_Qsys_iopll_0</ipxact:library>
       <ipxact:name>altera_iopll</ipxact:name>
       <ipxact:version>21.1.0</ipxact:version>
     </altera:entity_info>

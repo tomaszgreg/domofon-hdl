@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <deploy
- date="2026.07.13.23:17:05"
+ date="2026.07.14.17:50:13"
  outputDirectory="/home/togr/domofon/hdl/ip/domofon_lpddr4b_subsys/src/EMIF_Qsys_clock_bridge_0/">
  <perimeter>
   <parameter
@@ -24,7 +24,7 @@
   <parameter
      name="AUTO_DEVICE"
      type="String"
-     defaultValue="A5EB013BB23BE4SR1"
+     defaultValue="A5EB013BB23BE4SCS"
      onHdl="0"
      affectsHdl="1" />
   <parameter
@@ -77,7 +77,7 @@
    version="1.0"
    name="EMIF_Qsys_clock_bridge_0">
   <parameter name="AUTO_GENERATION_ID" value="0" />
-  <parameter name="AUTO_DEVICE" value="A5EB013BB23BE4SR1" />
+  <parameter name="AUTO_DEVICE" value="A5EB013BB23BE4SCS" />
   <parameter name="AUTO_IN_CLK_CLOCK_RATE" value="-1" />
   <parameter name="AUTO_DEVICE_FAMILY" value="Agilex 5" />
   <parameter name="AUTO_BOARD" value="default" />

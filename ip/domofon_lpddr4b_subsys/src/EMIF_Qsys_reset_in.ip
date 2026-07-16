@@ -12,7 +12,7 @@ the sole purpose of programming logic devices manufactured by
 Altera and sold by Altera or its authorized distributors.-->
 <ipxact:component xmlns:altera="http://www.altera.com/XMLSchema/IPXact2014/extensions" xmlns:ipxact="http://www.accellera.org/XMLSchema/IPXACT/1685-2014">
   <ipxact:vendor>Intel Corporation</ipxact:vendor>
-  <ipxact:library>domofon_lpddr4b_reset_in</ipxact:library>
+  <ipxact:library>EMIF_Qsys_reset_in</ipxact:library>
   <ipxact:name>reset_in</ipxact:name>
   <ipxact:version>19.2.0</ipxact:version>
   <ipxact:busInterfaces>
@@ -143,7 +143,6 @@ Altera and sold by Altera or its authorized distributors.-->
         <ipxact:fileSetRef>
           <ipxact:localName>QUARTUS_SYNTH</ipxact:localName>
         </ipxact:fileSetRef>
-        <ipxact:parameters></ipxact:parameters>
       </ipxact:componentInstantiation>
     </ipxact:instantiations>
     <ipxact:ports>
@@ -151,7 +150,6 @@ Altera and sold by Altera or its authorized distributors.-->
         <ipxact:name>clk</ipxact:name>
         <ipxact:wire>
           <ipxact:direction>in</ipxact:direction>
-          <ipxact:vectors></ipxact:vectors>
           <ipxact:wireTypeDefs>
             <ipxact:wireTypeDef>
               <ipxact:typeName>STD_LOGIC</ipxact:typeName>
@@ -164,7 +162,6 @@ Altera and sold by Altera or its authorized distributors.-->
         <ipxact:name>in_reset_n</ipxact:name>
         <ipxact:wire>
           <ipxact:direction>in</ipxact:direction>
-          <ipxact:vectors></ipxact:vectors>
           <ipxact:wireTypeDefs>
             <ipxact:wireTypeDef>
               <ipxact:typeName>STD_LOGIC</ipxact:typeName>
@@ -177,7 +174,6 @@ Altera and sold by Altera or its authorized distributors.-->
         <ipxact:name>out_reset_n</ipxact:name>
         <ipxact:wire>
           <ipxact:direction>out</ipxact:direction>
-          <ipxact:vectors></ipxact:vectors>
           <ipxact:wireTypeDefs>
             <ipxact:wireTypeDef>
               <ipxact:typeName>STD_LOGIC</ipxact:typeName>
@@ -191,7 +187,7 @@ Altera and sold by Altera or its authorized distributors.-->
   <ipxact:vendorExtensions>
     <altera:entity_info>
       <ipxact:vendor>Intel Corporation</ipxact:vendor>
-      <ipxact:library>domofon_lpddr4b_reset_in</ipxact:library>
+      <ipxact:library>EMIF_Qsys_reset_in</ipxact:library>
       <ipxact:name>altera_reset_bridge</ipxact:name>
       <ipxact:version>19.2.0</ipxact:version>
     </altera:entity_info>

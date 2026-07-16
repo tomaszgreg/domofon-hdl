@@ -146,6 +146,22 @@ proc add_domofon_edge_accel_component {} {
   add_instantiation_interface_port edge_out ast_edge_startofpacket startofpacket 1 STD_LOGIC Output
   add_instantiation_interface_port edge_out ast_edge_endofpacket endofpacket 1 STD_LOGIC Output
 
+  add_instantiation_interface hough_out avalon_streaming OUTPUT
+  set_instantiation_interface_parameter_value hough_out associatedClock clk
+  set_instantiation_interface_parameter_value hough_out associatedReset reset
+  set_instantiation_interface_parameter_value hough_out dataBitsPerSymbol 8
+  set_instantiation_interface_parameter_value hough_out readyLatency 0
+  set_instantiation_interface_parameter_value hough_out symbolsPerBeat 4
+  add_instantiation_interface_port hough_out ast_hough_valid valid 1 STD_LOGIC Output
+  add_instantiation_interface_port hough_out ast_hough_ready ready 1 STD_LOGIC Input
+  add_instantiation_interface_port hough_out ast_hough_data data 32 STD_LOGIC_VECTOR Output
+  add_instantiation_interface_port hough_out ast_hough_startofpacket startofpacket 1 STD_LOGIC Output
+  add_instantiation_interface_port hough_out ast_hough_endofpacket endofpacket 1 STD_LOGIC Output
+  # Same reason as pixels_in's ast_in_empty above: the adapter that widens
+  # this 32-bit hit-record stream up to dma_hough_write's 256-bit sink
+  # requires an "empty" port on the narrow side. Always 0 in RTL.
+  add_instantiation_interface_port hough_out ast_hough_empty empty 2 STD_LOGIC_VECTOR Output
+
   # accel.irq is disabled at the component level (domofon_edge_accel_mm_hw.tcl)
   # since it's not exported in this MVP subsystem, so no matching port needs
   # to be declared here.
@@ -199,13 +215,29 @@ configure_msgdma_common dma_read 1 $dma_read_data_width 16777216 $dma_burst_enab
 add_instance dma_write altera_msgdma
 configure_msgdma_common dma_write 2 $dma_write_data_width 4194304 $dma_burst_enable $dma_max_burst_count $dma_programmable_burst_enable
 
+# Hough hit-stream write engine: same 256-bit F2SDRAM-native width as
+# dma_write (the whole point of today's DMA fix was avoiding the narrow
+# 32-bit path's ~30-cycle-per-beat cost -- see dma_write_data_width
+# comment above; a hit-record stream at ~12.6MB/frame would take the same
+# ~20x hit if left narrow). accel.hough_out is a 32-bit/4-symbol Avalon-ST
+# source (see add_domofon_edge_accel_component's hough_out declaration);
+# Platform Designer auto-inserts a width-up adapter packing 8 hit-records
+# per 256-bit beat, using accel's ast_hough_empty for the (always-zero,
+# since hit words are always full 32-bit) last-beat symbol count.
+set dma_hough_write_data_width [domofon_env_int DOMOFON_DMA_HOUGH_WRITE_DATA_WIDTH 256]
+add_instance dma_hough_write altera_msgdma
+configure_msgdma_common dma_hough_write 2 $dma_hough_write_data_width 16777216 $dma_burst_enable $dma_max_burst_count $dma_programmable_burst_enable
+
 add_connection clk.out_clk reset.clk
 add_connection clk.out_clk accel.clk
 add_connection clk.out_clk dma_read.clock
 add_connection clk.out_clk dma_write.clock
+add_connection clk.out_clk dma_hough_write.clock
 add_connection reset.out_reset accel.reset
 add_connection reset.out_reset dma_read.reset_n
 add_connection reset.out_reset dma_write.reset_n
+add_connection reset.out_reset dma_hough_write.reset_n
+add_connection accel.hough_out dma_hough_write.st_sink
 
 # DOMOFON_DMA_BYPASS_ACCEL=1: wire dma_read.st_source directly to
 # dma_write.st_sink, skipping accel entirely, to isolate whether the
@@ -240,6 +272,11 @@ set_interface_property dma_write_csr EXPORT_OF dma_write.csr
 set_interface_property dma_write_descriptor EXPORT_OF dma_write.descriptor_slave
 set_interface_property dma_write_mm EXPORT_OF dma_write.mm_write
 set_interface_property dma_write_irq EXPORT_OF dma_write.csr_irq
+
+set_interface_property dma_hough_write_csr EXPORT_OF dma_hough_write.csr
+set_interface_property dma_hough_write_descriptor EXPORT_OF dma_hough_write.descriptor_slave
+set_interface_property dma_hough_write_mm EXPORT_OF dma_hough_write.mm_write
+set_interface_property dma_hough_write_irq EXPORT_OF dma_hough_write.csr_irq
 
 proc domofon_absolutize_component_path {qsys_path relative_ref absolute_ref} {
   set fh [open $qsys_path r]

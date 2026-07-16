@@ -91,6 +91,26 @@ add_interface_port edge_out ast_edge_data data Output 8
 add_interface_port edge_out ast_edge_startofpacket startofpacket Output 1
 add_interface_port edge_out ast_edge_endofpacket endofpacket Output 1
 
+add_interface hough_out avalon_streaming source
+set_interface_property hough_out associatedClock clk
+set_interface_property hough_out associatedReset reset
+set_interface_property hough_out dataBitsPerSymbol 8
+set_interface_property hough_out symbolsPerBeat 4
+set_interface_property hough_out readyLatency 0
+add_interface_port hough_out ast_hough_valid valid Output 1
+add_interface_port hough_out ast_hough_ready ready Input 1
+add_interface_port hough_out ast_hough_data data Output 32
+add_interface_port hough_out ast_hough_startofpacket startofpacket Output 1
+add_interface_port hough_out ast_hough_endofpacket endofpacket Output 1
+# Required for the same reason ast_in_empty was added to pixels_in
+# (create_dma_subsystem.tcl): Platform Designer's avalon_st_adapter, when
+# it width-converts a narrow (32-bit/4-symbol) source into the wide
+# (256-bit) mSGDMA write sink, requires an "empty" port on the narrow
+# side or generation fails ("input interface uses the empty signal,
+# output interface does not"). Always driven 0 in RTL -- hit words are
+# always full 32-bit, never partial.
+add_interface_port hough_out ast_hough_empty empty Output 2
+
 add_interface irq interrupt sender
 set_interface_property irq ENABLED false
 set_interface_property irq associatedAddressablePoint csr
