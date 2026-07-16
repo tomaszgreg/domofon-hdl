@@ -35,7 +35,18 @@ module domofon_edge_stream_wrapper #(
   output logic signed [63:0] lap_sum,
   output logic [63:0] lap_sumsq,
   output logic [31:0] light_count,
-  output logic [63:0] light_sum
+  output logic [63:0] light_sum,
+
+  input  logic         cfg_hough_enable,
+  input  logic         cfg_hough_mode_dump,
+  input  logic [31:0]  cfg_hough_max_votes,
+  output logic         ast_hough_valid,
+  input  logic         ast_hough_ready,
+  output logic [31:0]  ast_hough_data,
+  output logic         ast_hough_startofpacket,
+  output logic         ast_hough_endofpacket,
+  output logic [31:0]  hough_hit_count,
+  output logic [31:0]  hough_dropped_count
 );
   logic accept_pixel;
   logic core_ready;
@@ -60,12 +71,20 @@ module domofon_edge_stream_wrapper #(
   // of 8 pixels could even be accepted. core_ready is hardwired below (see
   // domofon_pixel_core) -- the core has no need to stall -- so that
   // coupling only existed to avoid overrunning the AST output register.
-  // Replaced with a full-frame-sized BRAM FIFO: pixel intake now runs
-  // unthrottled (in_ready = core_ready, i.e. always 1) and the tiny edge
-  // stream drains from the FIFO independently, at whatever pace the write
-  // side manages, without stalling the 32x-larger read/compute pipeline.
-  // Sized for one full 1920x1080 bitmap (259200 bytes) plus margin.
-  localparam int EDGE_FIFO_DEPTH = 262144;
+  // Replaced with a BRAM FIFO: pixel intake now runs unthrottled
+  // (in_ready = core_ready, i.e. always 1) and the tiny edge stream drains
+  // from the FIFO independently, at whatever pace the write side manages,
+  // without stalling the 32x-larger read/compute pipeline.
+  //
+  // Originally sized for one full 1920x1080 bitmap (262144 entries = 128
+  // M20K); halved 2026-07-15 to make room for the Hough gen-2 accumulator
+  // banks (fitter demanded 379/358 M20K device-wide). Half a frame of
+  // slack is still ~30x more than needed: the producer emits at most 1
+  // byte per 8 pixel-cycles (~12MB/s) while dma_write drains at a
+  // measured ~380MB/s -- the FIFO only ever holds a burst backlog, the
+  // full-frame sizing was belt-and-braces from the F2SDRAM-stall era
+  // (since fixed, see dma-bottleneck-span-extender).
+  localparam int EDGE_FIFO_DEPTH = 131072;
   localparam int EDGE_FIFO_AW    = $clog2(EDGE_FIFO_DEPTH);
 
   logic [9:0] efifo_mem [0:EDGE_FIFO_DEPTH-1];
@@ -122,6 +141,27 @@ module domofon_edge_stream_wrapper #(
     .lap_sumsq(lap_sumsq),
     .light_count(light_count),
     .light_sum(light_sum)
+  );
+
+  domofon_hough_voter hough_voter (
+    .clk(clk),
+    .rst_n(rst_n),
+    .frame_start(accept_pixel && in_startofpacket),
+    .frame_done(core_frame_done),
+    .cfg_enable(cfg_hough_enable),
+    .cfg_mode_dump(cfg_hough_mode_dump),
+    .cfg_max_votes(cfg_hough_max_votes),
+    .filter_x(core_filter_x),
+    .filter_y(core_filter_y),
+    .edge_flag(core_edge_flag),
+    .filter_valid(core_filter_valid),
+    .ast_hough_valid(ast_hough_valid),
+    .ast_hough_ready(ast_hough_ready),
+    .ast_hough_data(ast_hough_data),
+    .ast_hough_startofpacket(ast_hough_startofpacket),
+    .ast_hough_endofpacket(ast_hough_endofpacket),
+    .hit_count(hough_hit_count),
+    .dropped_count(hough_dropped_count)
   );
 
   // Producer: pack 8 edge flags into a byte, push completed bytes (or a

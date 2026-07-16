@@ -33,6 +33,10 @@ tabeli sa podane jako offsety bajtowe widziane przez software.
 | `0x68` | `CYCLE_COUNTER` | R | licznik cykli zegara `clk`, wolny, do pomiaru czasu na sprzecie |
 | `0x6c` | `FRAME_START_CYCLE` | R | wartosc `CYCLE_COUNTER` zatrzaśnięta na `frame_start_accept` |
 | `0x70` | `LAST_PIXEL_CYCLE` | R | wartosc `CYCLE_COUNTER` zatrzaśnięta na kazdym przyjętym pikselu |
+| `0x74` | `HOUGH_CONTROL` | R/W | bit0 `enable` -- wlacza `domofon_hough_voter`; bit1 `mode_dump` -- 0=strumien rekordow trafien (legacy/walidacja), 1=dump akumulatora z BRAM (produkcyjny); tryb zatrzaskiwany na `frame_start` |
+| `0x78` | `HOUGH_MAX_VOTES` | R/W | limit pikseli krawedzi przetwarzanych w jednej klatce; reset domyslny 100000 (software ustawia 200000 dla dump / 93000 dla hits -- patrz `internal/fpgaaccel/accel.go`) |
+| `0x7c` | `HOUGH_HIT_COUNT` | R | tryb hits: liczba wyemitowanych rekordow; tryb dump: laczna liczba zbinowanych glosow (45 x przyjete piksele) -- musi byc rowna sumie wszystkich binow dumpu (niezmiennik sprawdzany przez software co klatke) |
+| `0x80` | `HOUGH_DROPPED_COUNT` | R | liczba pikseli krawedzi odrzuconych (pelny bufor FIFO, limit `HOUGH_MAX_VOTES`, lub piksele przybyle podczas init/dump/clear bankow) |
 
 `enable` uzbraja akcelerator. Przetwarzanie faktycznie startuje na pierwszym
 zaakceptowanym `startofpacket` strumienia pikseli. `busy` jest ustawiane od SOP
@@ -63,10 +67,28 @@ niosą BGR/RGB zgodnie z `bgr_order`, a bity `[31:24]` sa ignorowane. To pasuje
 do mSGDMA i buforow BGRx/RGBx; jesli zrodlem jest ciasne BGR24, software albo
 osobny adapter musi przepakowac klatke.
 
-Pierwszy wrapper strumieniowy pakuje `edge_flag` po 8 pikseli na bajt. Dla
-rdzenia 3x3 poprawne krawedzie sa generowane dla wewnetrznych pikseli, a brzeg
-obrazu powinien byc traktowany przez software jako zero. Dla 1920x1080
-minimalny bufor 1-bit edge mapy to okolo 260 KiB, jesli zapisujemy tylko bity.
+**Uklad edge mapy na drucie (wazne, znalezione 2026-07-16):** wrapper pakuje
+`edge_flag` po 8 na bajt WYLACZNIE dla pikseli z `filter_valid`, czyli dla
+centrow 3x3 (`cx` w `[1,width-2]`, `cy` w `[1,height-2]`) w porzadku
+rastrowym, **bez wyrownania wierszy i bez pikseli brzegowych** -- strumien to
+skompaktowane `(width-2)x(height-2)` bitow (dla 1920x1080: 258451 bajtow,
+EOP na ostatnim, czesciowym bajcie), a NIE pelna mapa row-major
+`width x height`. Software odczytujacy bufor wprost jako row-major dostaje
+mape scinana o ~2px na wiersz (narastajaco) -- dokladnie to psulo
+`WalkSegment` do 2026-07-16. `internal/fpgaaccel/accel.go::expandEdgeMap`
+rozpakowuje strumien do pelnej mapy row-major z zerowa ramka 1px; kazdy
+nowy konsument bufora edge musi zrobic to samo (albo docelowo zmienic
+pakowanie w RTL na pelne wiersze).
+
+**Znane ograniczenia (do nastepnego spinu RTL):**
+- tryb hits Hougha nie emituje EOP, jesli voter oproznil FIFO zanim
+  przyszedl `frame_done` (rzadkie sceny) -- DMA wisi do timeoutu; tryb
+  jest walidacyjny, test A/B wymaga sceny z zaleglosciami w FIFO. Fix
+  (rekord-sentinel z EOP przy koncu klatki) zaplanowany na kolejny spin.
+- `efifo` edge mapy (po zmniejszeniu do 131072 wpisow) w razie >10ms
+  przestoju F2SDRAM moze zgubic bajty bez sygnalizacji (push przy pelnym
+  FIFO jest cichy); drenaz ~380MB/s vs produkcja ~12MB/s daje ~30x zapasu.
+  Licznik przepelnien w CSR zaplanowany na kolejny spin.
 
 Jesli uzywamy DDR FPGA na DE25-Nano, rejestry adresowe moga wskazywac bufor w
 tej przestrzeni zamiast w pamieci HPS/CMA. Driver po stronie HPS nadal powinien
@@ -75,6 +97,82 @@ raportowac czasy:
 - `phone_fpga_submit_ms`,
 - `phone_fpga_wait_ms`,
 - `phone_fpga_total_ms`.
+
+## Hough generacja 2: akumulacja w BRAM (`domofon_hough_voter`, `dma_hough_write`)
+
+Dla kazdego piksela z `edge_flag=1` (ten sam strumien co edge map, ten sam
+przebieg co Sobel -- zero dodatkowego odczytu klatki) rdzen
+`domofon_hough_voter` (`hdl/rtl/domofon_hough_voter.sv`) liczy `rho` dla
+45 katow theta (co 4°, 0-176°) w **5 rownoleglych torach po 9 katow**
+(~9 cykli/piksel, ~200K pikseli/klatke -- pelne pokrycie kazdej realnej
+sceny; generacja 1 robila 2 cykle x 90 theta szeregowo = ~11.5K pikseli,
+wylacznie gora kadru) i **akumuluje glosy na miejscu w bankach M20K**
+(9x1102 binow x 16 bit na tor; rho binowane po 4px: `bin = rho_biased>>2`).
+
+Dwa tryby wyjscia (`HOUGH_CONTROL` bit1), oba przez ten sam silnik mSGDMA
+(`dma_hough_write`) do bufora `udmabuf2`:
+
+**Tryb dump (bit1=1, produkcyjny):** po `frame_done` caly akumulator
+45x1102 wyplywa theta-major, dwa 16-bitowe biny na slowo 32-bit
+(zdekodowane slowo: parzysty bin w dolnej polowie), 24795 slow = 99180 B,
+SOP na pierwszym i EOP na ostatnim slowie -- EOP jest bezwarunkowy, wiec
+klatka bez krawedzi tez konczy transfer (znika stary przypadek timeoutu
+przy zerowej klatce). Kazdy bin jest zerowany w cyklu po odczycie
+(clear-on-read) -- nastepna klatka startuje z czystym akumulatorem. Po
+resecie banki sa zerowane automatycznie (~10K cykli) przed przyjeciem
+pierwszego piksela.
+
+**Tryb hits (bit1=0, walidacyjny wzorzec):** jeden 32-bitowy rekord na
+pare (piksel,theta), rho w PELNEJ rozdzielczosci 1px:
+
+| Bity | Pole | Opis |
+| --- | --- | --- |
+| `[31:21]` | -- | zarezerwowane, zawsze 0 |
+| `[20:14]` | `theta_idx` | 0-44, kat = `theta_idx*4` stopni |
+| `[13:0]` | `rho_biased` | `rho + 2203` (nieujemne) |
+
+Banki akumuluja rowniez w trybie hits (po klatce czyszczone po cichu),
+wiec test A/B (`houghcompare -mode ab`, wysoki prog krawedzi = zero
+dropow) porownuje zbinowany strumien rekordow z dumpem tej samej klatki
+bit w bit.
+
+**Kolejnosc bajtow (wazna lekcja):** strumien Avalon-ST niesie pierwszy
+symbol w starszych bitach, wiec kazde 32-bitowe slowo laduje w pamieci HPS
+z odwroconymi bajtami wzgledem pakowania w RTL -- software dekoduje kazde
+wyrownane slowo przez `binary.BigEndian` (`internal/fpgaaccel/accel.go`).
+Poprawnosc transferu pilnowana niezmiennikiem: suma wszystkich binow
+dumpu == `HOUGH_HIT_COUNT`, sprawdzane co klatke.
+
+Peak-detection i spacer po krawedziach (wyznaczenie koncow odcinka)
+pozostaja w Go (`FindPeaks`, `WalkSegment` z sonda boczna ±2px
+kompensujaca 4px biny rho); koszt binowania na CPU (5-16ms/klatke w gen 1)
+znika. Wzorzec DDR-jako-akumulator (RMW per glos) pozostaje odrzucony;
+pelnorozdzielczy wariant kubelkowy na LPDDR4B opisany w planie jako
+opcja awaryjna.
+
+`HOUGH_MAX_VOTES` (patrz wyzej) ogranicza najgorszy przypadek: bez tego
+limitu patologiczna klatka (bardzo wysoka gestosc krawedzi) moglaby
+zapchac FIFO wejsciowe rdzenia glosujacego na dlugo -- rdzen NIE
+backpressure'uje Sobela/Laplace'a/swiatla (celowo, zeby nie ryzykowac juz
+dzialajacych sciezek), tylko po cichu odrzuca nadmiarowe glosy
+(`HOUGH_DROPPED_COUNT`).
+
+Zweryfikowane na realnej klatce z kamery (`houghcompare`, patrz
+`cmd/houghcompare`): sciezka FPGA (Sobel+voting+DMA+bin+peak+walk) ~42ms
+total, kontra OpenCV `HoughLinesP` ~1.3-2.4s dla porownywalnej liczby
+wykrytych linii (dobrany prog OpenCV `-cv-min-votes 350`, patrz komentarz
+w `cmd/houghcompare/main.go`) -- ~30-50x przyspieszenie przy podobnej
+selektywnosci wyjscia, nie tylko przy "mniejszej liczbie odcinkow".
+
+`intercom-server` ma teraz opcjonalna sciezke "shadow" uruchamiajaca ten
+sam Hough-voting w tle (bez wplywu na decyzje autoryzacji) rownolegle do
+istniejacej sciezki OpenCV -- flaga `--fpga-hough-buffer udmabuf2` (domyslnie
+puste = wylaczone), wymaga `--fpga-mode shadow` i dziala na tym samym
+przebiegu Sobela co juz istniejacy FPGA-shadow dla sharpness/light (zero
+dodatkowego transferu klatki). Wyniki logowane per-klatka (`phone hough
+shadow: ...`) i dostepne w `PhoneAnalyzeTiming.Hough*` (internal/auth/phone.go).
+Docelowo trzecia sciezka -- binowanie/peak-detection tez na FPGA (BRAM
+zamiast Go) -- jest swiadomie odlozona na potem.
 
 ## LPDDR4B bring-up (PIO, poza `domofon_edge_accel_mm`)
 

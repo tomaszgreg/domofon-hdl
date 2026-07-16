@@ -33,8 +33,16 @@ module domofon_edge_accel_mm #(
   output logic        ast_edge_startofpacket,
   output logic        ast_edge_endofpacket,
 
+  output logic        ast_hough_valid,
+  input  logic        ast_hough_ready,
+  output logic [31:0] ast_hough_data,
+  output logic        ast_hough_startofpacket,
+  output logic        ast_hough_endofpacket,
+  output logic [1:0]  ast_hough_empty, // always 0: hit words are always full 32-bit, never partial
+
   output logic        irq
 );
+  assign ast_hough_empty = 2'b00;
   localparam logic [5:0] ADDR_CONTROL        = 6'h00;
   localparam logic [5:0] ADDR_STATUS         = 6'h01;
   localparam logic [5:0] ADDR_FRAME_SIZE     = 6'h02;
@@ -77,11 +85,28 @@ module domofon_edge_accel_mm #(
   // involvement in that number.
   localparam logic [5:0] ADDR_FRAME_START_CYCLE = 6'h1b;
   localparam logic [5:0] ADDR_LAST_PIXEL_CYCLE  = 6'h1c;
+  // Hough voting (domofon_hough_voter): HOUGH_CONTROL bit0 gates voting
+  // live (domofon_hough_voter samples cfg_enable continuously, not just
+  // at frame_start -- set it before frame_start for well-defined
+  // whole-frame coverage). HOUGH_MAX_VOTES caps edge-pixels-processed per
+  // frame (worst-case latency bound, see domofon_hough_voter.sv).
+  // HIT_COUNT/DROPPED_COUNT are read-only snapshots of the voter's own
+  // free-running counters, valid once frame_done has fired.
+  localparam logic [5:0] ADDR_HOUGH_CONTROL       = 6'h1d;
+  localparam logic [5:0] ADDR_HOUGH_MAX_VOTES     = 6'h1e;
+  localparam logic [5:0] ADDR_HOUGH_HIT_COUNT     = 6'h1f;
+  localparam logic [5:0] ADDR_HOUGH_DROPPED_COUNT = 6'h20;
   localparam int MAX_WIDTH_LIMIT = (MAX_WIDTH > 65535) ? 65535 : MAX_WIDTH;
 
   logic [31:0] cycle_counter;
   logic [31:0] frame_start_cycle;
   logic [31:0] last_pixel_cycle;
+
+  logic        cfg_hough_enable;
+  logic        cfg_hough_mode_dump; // HOUGH_CONTROL bit1: 0=hit-record stream, 1=accumulator dump
+  logic [31:0] cfg_hough_max_votes;
+  logic [31:0] hough_hit_count;
+  logic [31:0] hough_dropped_count;
 
   logic        control_enable;
   logic        control_irq_enable;
@@ -162,7 +187,18 @@ module domofon_edge_accel_mm #(
     .lap_sum(lap_sum),
     .lap_sumsq(lap_sumsq),
     .light_count(light_count),
-    .light_sum(light_sum)
+    .light_sum(light_sum),
+
+    .cfg_hough_enable(cfg_hough_enable),
+    .cfg_hough_mode_dump(cfg_hough_mode_dump),
+    .cfg_hough_max_votes(cfg_hough_max_votes),
+    .ast_hough_valid(ast_hough_valid),
+    .ast_hough_ready(ast_hough_ready),
+    .ast_hough_data(ast_hough_data),
+    .ast_hough_startofpacket(ast_hough_startofpacket),
+    .ast_hough_endofpacket(ast_hough_endofpacket),
+    .hough_hit_count(hough_hit_count),
+    .hough_dropped_count(hough_dropped_count)
   );
 
   always_ff @(posedge clk) begin
@@ -211,6 +247,9 @@ module domofon_edge_accel_mm #(
       gray_addr <= 64'd0;
       src_stride <= 32'd0;
       edge_stride <= 32'd0;
+      cfg_hough_enable <= 1'b0;
+      cfg_hough_mode_dump <= 1'b0;
+      cfg_hough_max_votes <= 32'd100000;
     end else begin
       if (frame_start_accept) begin
         status_busy <= 1'b1;
@@ -274,6 +313,11 @@ module domofon_edge_accel_mm #(
           ADDR_GRAY_ADDR_HI: gray_addr[63:32] <= avs_writedata;
           ADDR_SRC_STRIDE: src_stride <= avs_writedata;
           ADDR_EDGE_STRIDE: edge_stride <= avs_writedata;
+          ADDR_HOUGH_CONTROL: begin
+            cfg_hough_enable <= avs_writedata[0];
+            cfg_hough_mode_dump <= avs_writedata[1];
+          end
+          ADDR_HOUGH_MAX_VOTES: cfg_hough_max_votes <= avs_writedata;
           default: begin
           end
         endcase
@@ -315,6 +359,10 @@ module domofon_edge_accel_mm #(
         ADDR_CYCLE_COUNTER: avs_readdata = cycle_counter;
         ADDR_FRAME_START_CYCLE: avs_readdata = frame_start_cycle;
         ADDR_LAST_PIXEL_CYCLE: avs_readdata = last_pixel_cycle;
+        ADDR_HOUGH_CONTROL: avs_readdata = {30'd0, cfg_hough_mode_dump, cfg_hough_enable};
+        ADDR_HOUGH_MAX_VOTES: avs_readdata = cfg_hough_max_votes;
+        ADDR_HOUGH_HIT_COUNT: avs_readdata = hough_hit_count;
+        ADDR_HOUGH_DROPPED_COUNT: avs_readdata = hough_dropped_count;
         default: avs_readdata = 32'd0;
       endcase
     end
