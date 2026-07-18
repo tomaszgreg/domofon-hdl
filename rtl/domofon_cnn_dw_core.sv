@@ -61,14 +61,16 @@ module domofon_cnn_dw_core #(
         if (par_we) par_mem[par_waddr] <= par_wdata;
     end
 
-    // 3 row buffers
-    logic [255:0] rowbuf [3][MaxW];
-    logic [1:0]   fill_sel;         // buffer being filled
+    // 3 row buffers packed into ONE M20K, addressed {slot[1:0], x[6:0]}.
+    // A [3][MaxW]x256b register array cost ~86k registers; this single
+    // dual-port RAM maps to M20K (headroom available) instead. Only one
+    // read and one write happen per cycle (fill and compute are disjoint
+    // states), so a simple dual-port RAM suffices.
+    logic [255:0] rowbuf_mem [512];
     logic [7:0]   fill_x;
     logic [8:0]   fill_y;           // next input row index to load
-    logic [1:0]   rb_of_top;        // buffer holding input row (y*s-1)
 
-    typedef enum logic [2:0] {S_IDLE, S_WEIGHTS, S_PRIME, S_ROW_LOAD, S_COMPUTE, S_DONE} state_e;
+    typedef enum logic [2:0] {S_IDLE, S_WEIGHTS, S_PRIME, S_ROW_LOAD, S_COMPUTE, S_DRAIN, S_DONE} state_e;
     state_e state;
 
     logic [7:0] out_w, out_h;
@@ -102,12 +104,19 @@ module domofon_cnn_dw_core #(
     logic [3:0]   t1_tap;
     logic [255:0] t1_word;
 
+    // RAM: fill writes in S_PRIME/S_ROW_LOAD, compute reads in S_COMPUTE
+    wire do_fill = ((state == S_PRIME) || (state == S_ROW_LOAD && !rows_ok)) && a_valid;
+    wire [1:0] fill_slot = 2'(fill_y % 3);
+    always_ff @(posedge clk) begin
+        if (do_fill) rowbuf_mem[{fill_slot, fill_x[6:0]}] <= a_data;
+        t1_word <= rowbuf_mem[{rb_idx, ix[6:0]}];
+    end
+
     always_ff @(posedge clk) begin
         t1_valid <= (state == S_COMPUTE) && (tap < 4'd9);
         t1_last  <= (state == S_COMPUTE) && (tap == 4'd8);
         t1_oob   <= oob;
         t1_tap   <= tap;
-        t1_word  <= rowbuf[rb_idx][ix[6:0]];
     end
 
     logic signed [31:0] acc [32];
@@ -124,59 +133,66 @@ module domofon_cnn_dw_core #(
         end
     end
 
-    // requant lanes
-    logic rq_issue;
-    logic rq_out_valid [32];
-    logic signed [7:0] rq_out [32];
+    // ------------------------------------------------------------------
+    // shared requant: one unit, drained one lane per cycle (drain is
+    // latency-tolerant). 32 parallel units cost ~19k ALUT + 64 DSP; this
+    // is a single unit fed by a lane counter, results assembled into the
+    // 256-bit output beat. Driven by the FSM's S_DRAIN phase (dl counter).
+    // ------------------------------------------------------------------
+    logic [5:0]  dl;                 // drain lane 0..31, set by FSM
+    wire         rq_issue = (state == S_DRAIN); // one issue per lane, dl-aligned
+    logic [96:0] rq_par;
+    logic signed [31:0] rq_mac;
+    logic        rq_ov;
+    logic signed [7:0]  rq_oq;
+    always_comb begin
+        rq_par = par_mem[dl[4:0]];
+        rq_mac = acc[dl[4:0]];
+    end
+    domofon_cnn_requant u_rq (
+        .clk(clk), .in_valid(rq_issue), .mac_sum(rq_mac),
+        .bias(rq_par[96:65]), .m_pos(rq_par[64:49]), .m_neg(rq_par[48:32]),
+        .sh_pos(rq_par[31:26]), .sh_neg(rq_par[25:20]),
+        .out_valid(rq_ov), .out_q(rq_oq)
+    );
 
-    generate
-        for (genvar c = 0; c < 32; c++) begin : g_rq
-            domofon_cnn_requant u_rq (
-                .clk       (clk),
-                .in_valid  (rq_issue),
-                .mac_sum   (acc[c]),
-                .bias      (par_mem[c][96:65]),
-                .m_pos     (par_mem[c][64:49]),
-                .m_neg     (par_mem[c][48:32]),
-                .sh_pos    (par_mem[c][31:26]),
-                .sh_neg    (par_mem[c][25:20]),
-                .out_valid (rq_out_valid[c]),
-                .out_q     (rq_out[c])
-            );
-        end
-    endgenerate
+    // lane index + coords follow the issue through the 3-stage requant pipe
+    logic [4:0] lane_d [3];
+    logic [7:0] dx_d [3], dy_d [3];
+    always_ff @(posedge clk) begin
+        lane_d[0] <= dl[4:0]; lane_d[1] <= lane_d[0]; lane_d[2] <= lane_d[1];
+        dx_d[0] <= cx; dx_d[1] <= dx_d[0]; dx_d[2] <= dx_d[1];
+        dy_d[0] <= cy; dy_d[1] <= dy_d[0]; dy_d[2] <= dy_d[1];
+    end
 
-    // requant pipe occupancy: S_DONE must not finish while beats are in flight
+    logic [255:0] out_asm;
+    always_ff @(posedge clk) begin
+        if (rq_ov) out_asm[lane_d[2]*8 +: 8] <= rq_oq;
+    end
+
+    // requant pipe occupancy: S_DONE must not finish while beats in flight
     logic [2:0] rq_inflight;
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) rq_inflight <= '0;
+        else unique case ({rq_issue, rq_ov})
+            2'b10: rq_inflight <= rq_inflight + 3'd1;
+            2'b01: rq_inflight <= rq_inflight - 3'd1;
+            default: ;
+        endcase
+    end
+
+    // emit the assembled beat the cycle the last lane's result lands
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) out_valid <= 1'b0;
         else begin
-            unique case ({rq_issue, rq_out_valid[0]})
-                2'b10: rq_inflight <= rq_inflight + 3'd1;
-                2'b01: rq_inflight <= rq_inflight - 3'd1;
-                default: ;
-            endcase
+            out_valid <= 1'b0;
+            if (rq_ov && lane_d[2] == 5'd31) begin
+                out_valid <= 1'b1;
+                out_data  <= {rq_oq, out_asm[247:0]}; // include lane 31 now
+                out_x     <= dx_d[2];
+                out_y     <= dy_d[2];
+            end
         end
-    end
-
-    // coordinate tags through the requant pipe (4 deep: issue reg + 3 stages)
-    logic [7:0] tx_d [4];
-    logic [7:0] ty_d [4];
-    always_ff @(posedge clk) begin
-        tx_d[0] <= cx;
-        ty_d[0] <= cy;
-        for (int i = 1; i < 4; i++) begin
-            tx_d[i] <= tx_d[i-1];
-            ty_d[i] <= ty_d[i-1];
-        end
-    end
-
-    always_comb begin
-        out_valid = rq_out_valid[0];
-        for (int c = 0; c < 32; c++)
-            out_data[c*8 +: 8] = rq_out[c];
-        out_x = tx_d[3];
-        out_y = ty_d[3];
     end
 
     // ------------------------------------------------------------------
@@ -187,7 +203,6 @@ module domofon_cnn_dw_core #(
             state <= S_IDLE;
             busy  <= 1'b0;
             done  <= 1'b0;
-            rq_issue <= 1'b0;
             w_row <= '0;
             fill_x <= '0;
             fill_y <= '0;
@@ -197,7 +212,6 @@ module domofon_cnn_dw_core #(
             tap <= '0;
         end else begin
             done <= 1'b0;
-            rq_issue <= 1'b0;
             unique case (state)
                 S_IDLE: begin
                     if (start) begin
@@ -232,7 +246,7 @@ module domofon_cnn_dw_core #(
                 S_PRIME: begin
                     // load input rows 0 and 1 (row -1 is border zeros)
                     if (a_valid) begin
-                        rowbuf[2'(fill_y % 3)][fill_x[6:0]] <= a_data;
+                        // rowbuf_mem write handled by the RAM block (do_fill)
                         if (fill_x == cfg_in_w - 8'd1) begin
                             fill_x <= '0;
                             fill_y <= fill_y + 9'd1;
@@ -251,7 +265,7 @@ module domofon_cnn_dw_core #(
                     if (rows_ok) begin
                         state <= S_COMPUTE;
                     end else if (a_valid) begin
-                        rowbuf[2'(fill_y % 3)][fill_x[6:0]] <= a_data;
+                        // rowbuf_mem write handled by the RAM block (do_fill)
                         if (fill_x == cfg_in_w - 8'd1) begin
                             fill_x <= '0;
                             fill_y <= fill_y + 9'd1;
@@ -262,10 +276,23 @@ module domofon_cnn_dw_core #(
                     end
                 end
                 S_COMPUTE: begin
+                    // sweep taps 0..9 (tap 9 lets the last accumulation
+                    // retire into acc), then drain the 32 lanes serially
                     if (tap == 4'd9) begin
-                        // wait one cycle for last MAC to retire, then requant
-                        rq_issue <= 1'b1;
                         tap <= '0;
+                        dl  <= '0;
+                        state <= S_DRAIN;
+                    end else begin
+                        tap <= tap + 4'd1;
+                    end
+                end
+                S_DRAIN: begin
+                    // one requant issue per lane; acc is stable (fully
+                    // accumulated) and each lane's mac is captured into the
+                    // requant pipe at its issue cycle, so advancing the pixel
+                    // (and clearing acc) after the last issue is safe.
+                    if (dl == 6'd31) begin
+                        dl <= '0;
                         if (cx == out_w - 8'd1) begin
                             cx <= '0;
                             if (cy == out_h - 8'd1) begin
@@ -276,9 +303,10 @@ module domofon_cnn_dw_core #(
                             end
                         end else begin
                             cx <= cx + 8'd1;
+                            state <= S_COMPUTE;
                         end
                     end else begin
-                        tap <= tap + 4'd1;
+                        dl <= dl + 6'd1;
                     end
                 end
                 S_DONE: begin
