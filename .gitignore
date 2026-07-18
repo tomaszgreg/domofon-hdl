@@ -11,3 +11,8 @@ output_files/
 *.sof
 *.pof
 *.sta.rpt
+scripts/__pycache__/
+scripts/dni/
+scripts/qdb/
+scripts/*.qpf
+scripts/*.qsf
