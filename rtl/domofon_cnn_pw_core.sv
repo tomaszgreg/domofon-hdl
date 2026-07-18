@@ -177,56 +177,48 @@ module domofon_cnn_pw_core #(
     // ------------------------------------------------------------------
     // drain / requant
     // ------------------------------------------------------------------
-    logic [5:0] dpix;
-    logic [3:0] dlane;
+    logic [5:0] dpix;               // drain pixel (int8 + raw)
+    logic [4:0] dlane;              // drain lane 0..15 (int8 inner, raw outer)
 
-    logic        rq_issue;         // stable during drain-issue cycles
-    logic [5:0]  rq_pix_d [4];     // tag pipe matching requant latency
-    logic [6:0]  rq_oct_d [4];
-    logic [96:0] rq_par [16];
-    logic        rq_out_valid [16];
-    logic signed [7:0] rq_out [16];
+    // Single shared requant unit (int8 mode): drained one lane per cycle,
+    // pixel-outer/lane-inner, results assembled into the 128-bit beat.
+    // 16 parallel units cost ~6k ALUT + 32 DSP; this is one, fed serially.
+    wire         rq_issue = (state == S_DRAIN) && !cfg_raw_out;
+    logic [96:0] rq_par_sel;
+    logic signed [31:0] rq_mac;
+    always_comb begin
+        rq_par_sel = par_mem[10'(32'(oct) * 32'd16 + 32'(dlane))];
+        rq_mac     = acc[dlane[3:0]][dpix];
+    end
+    logic        rq_ov;
+    logic signed [7:0] rq_oq;
+    domofon_cnn_requant u_rq (
+        .clk(clk), .in_valid(rq_issue), .mac_sum(rq_mac),
+        .bias(rq_par_sel[96:65]), .m_pos(rq_par_sel[64:49]),
+        .m_neg(rq_par_sel[48:32]), .sh_pos(rq_par_sel[31:26]),
+        .sh_neg(rq_par_sel[25:20]), .out_valid(rq_ov), .out_q(rq_oq)
+    );
 
+    // lane/coord tags follow the issue through the 3-stage requant pipe
+    logic [3:0] lane_d [3];
+    logic [5:0] pix_d [3];
+    logic [6:0] oct_d [3];
     always_ff @(posedge clk) begin
-        rq_pix_d[0] <= dpix;
-        rq_oct_d[0] <= oct;
-        for (int i = 1; i < 4; i++) begin
-            rq_pix_d[i] <= rq_pix_d[i-1];
-            rq_oct_d[i] <= rq_oct_d[i-1];
-        end
+        lane_d[0] <= dlane[3:0]; lane_d[1] <= lane_d[0]; lane_d[2] <= lane_d[1];
+        pix_d[0]  <= dpix;       pix_d[1]  <= pix_d[0];  pix_d[2]  <= pix_d[1];
+        oct_d[0]  <= oct;        oct_d[1]  <= oct_d[0];  oct_d[2]  <= oct_d[1];
     end
 
-    // requant intake is aligned with rq_issue: both rq_issue and rq_pix_d[0]
-    // lag dpix by exactly one register, so in_valid(k) pairs with acc[k]
-    generate
-        for (genvar l = 0; l < 16; l++) begin : g_rq
-            domofon_cnn_requant u_rq (
-                .clk       (clk),
-                .in_valid  (rq_issue),
-                .mac_sum   (acc[l][rq_pix_d[0]]),
-                .bias      (rq_par[l][96:65]),
-                .m_pos     (rq_par[l][64:49]),
-                .m_neg     (rq_par[l][48:32]),
-                .sh_pos    (rq_par[l][31:26]),
-                .sh_neg    (rq_par[l][25:20]),
-                .out_valid (rq_out_valid[l]),
-                .out_q     (rq_out[l])
-            );
-        end
-    endgenerate
-
-    // params for the 16 lanes of the current oc tile load during S_FLUSH
+    logic [127:0] out_asm;
     always_ff @(posedge clk) begin
-        if (state == S_FLUSH)
-            for (int l = 0; l < 16; l++)
-                rq_par[l] <= par_mem[10'(32'(oct) * 32'd16 + l)];
+        if (rq_ov) out_asm[lane_d[2]*8 +: 8] <= rq_oq;
     end
 
-    // raw (FC) output path registers
+    // raw (FC) output path registers (unchanged: no requant)
     logic        raw_valid;
     logic [31:0] raw_data;
     logic [5:0]  raw_pix;
-    logic [3:0]  raw_lane;
+    logic [4:0]  raw_lane;
     logic [6:0]  raw_oct;
 
     // requant pipe occupancy (issue..out): to know when flushed
@@ -234,11 +226,29 @@ module domofon_cnn_pw_core #(
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) rq_inflight <= '0;
         else begin
-            unique case ({rq_issue, rq_out_valid[0]})
+            unique case ({rq_issue, rq_ov})
                 2'b10: rq_inflight <= rq_inflight + 3'd1;
                 2'b01: rq_inflight <= rq_inflight - 3'd1;
                 default: ;
             endcase
+        end
+    end
+
+    // int8 output: emit the assembled beat when lane 15's result lands
+    logic         int8_valid;
+    logic [127:0] int8_data;
+    logic [5:0]   int8_pix;
+    logic [6:0]   int8_oct;
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) int8_valid <= 1'b0;
+        else begin
+            int8_valid <= 1'b0;
+            if (rq_ov && lane_d[2] == 4'd15) begin
+                int8_valid <= 1'b1;
+                int8_data  <= {rq_oq, out_asm[119:0]};
+                int8_pix   <= pix_d[2];
+                int8_oct   <= oct_d[2];
+            end
         end
     end
 
@@ -256,14 +266,12 @@ module domofon_cnn_pw_core #(
             dpix  <= '0;
             dlane <= '0;
             wb_comp_sel <= 1'b0;
-            rq_issue <= 1'b0;
             raw_valid <= 1'b0;
         end else begin
             done <= 1'b0;
             raw_valid <= 1'b0;
             unique case (state)
                 S_IDLE: begin
-                    rq_issue <= 1'b0;
                     if (start) begin
                         busy <= 1'b1;
                         oct  <= '0;
@@ -300,32 +308,32 @@ module domofon_cnn_pw_core #(
                         raw_valid <= 1'b1;
                         // raw mode still owes the bias add (requant, which
                         // normally applies it, is bypassed) -- format §4
-                        raw_data  <= 32'(acc[dlane][dpix]
-                                         + signed'(rq_par[dlane][96:65]));
+                        raw_data  <= 32'(acc[dlane[3:0]][dpix]
+                                         + signed'(par_mem[10'(32'(oct)*32'd16
+                                                   + 32'(dlane))][96:65]));
                         raw_pix   <= dpix;
                         raw_lane  <= dlane;
                         raw_oct   <= oct;
-                        if (dlane == 4'd15) begin
+                        if (dlane == 5'd15) begin
                             dlane <= '0;
                             if (dpix == cfg_n_pix - 6'd1) state <= S_WAIT;
                             else dpix <= dpix + 6'd1;
                         end else begin
-                            dlane <= dlane + 4'd1;
+                            dlane <= dlane + 5'd1;
                         end
                     end else begin
-                        rq_issue <= 1'b1;
-                        if (dpix == cfg_n_pix - 6'd1) begin
-                            state <= S_WAIT;
+                        // int8: pixel-outer, lane-inner through one requant
+                        if (dlane == 5'd15) begin
+                            dlane <= '0;
+                            if (dpix == cfg_n_pix - 6'd1) state <= S_WAIT;
+                            else dpix <= dpix + 6'd1;
                         end else begin
-                            dpix <= dpix + 6'd1;
+                            dlane <= dlane + 5'd1;
                         end
                     end
                 end
                 S_WAIT: begin
-                    rq_issue <= 1'b0;
                     // wait for the requant pipe to flush before clearing acc
-                    // (acc is cleared by the S_WAIT term in the acc block --
-                    //  the last issue already sampled its mac_sum by now)
                     if (cfg_raw_out || (rq_inflight == 3'd0 && !rq_issue)) begin
                         if (oct == cfg_out_tiles - 7'd1) begin
                             state <= S_DONE;
@@ -353,17 +361,16 @@ module domofon_cnn_pw_core #(
             out_valid   = raw_valid;
             out_raw     = raw_data;
             out_pix     = raw_pix;
-            out_lane    = raw_lane;
+            out_lane    = raw_lane[3:0];
             out_oc_tile = raw_oct;
             out_q       = '0;
         end else begin
-            out_valid   = rq_out_valid[0];
-            for (int l = 0; l < 16; l++)
-                out_q[l*8 +: 8] = rq_out[l];
+            out_valid   = int8_valid;
+            out_q       = int8_data;
             out_raw     = '0;
             out_lane    = '0;
-            out_pix     = rq_pix_d[3];
-            out_oc_tile = rq_oct_d[3];
+            out_pix     = int8_pix;
+            out_oc_tile = int8_oct;
         end
     end
 
