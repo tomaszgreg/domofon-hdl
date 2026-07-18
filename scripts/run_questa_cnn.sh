@@ -22,7 +22,9 @@ vlib work
 vmap work work
 vlog -sv -work work ../../rtl/domofon_cnn_requant.sv
 vlog -sv -work work ../../rtl/domofon_cnn_pw_core.sv
+vlog -sv -work work ../../rtl/domofon_cnn_dw_core.sv
 vlog -sv -work work ../../sim/tb_domofon_cnn_pw.sv
+vlog -sv -work work ../../sim/tb_domofon_cnn_dw.sv
 quit -f
 EOF
 vsim -c -do compile.do
