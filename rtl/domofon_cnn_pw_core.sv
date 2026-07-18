@@ -159,43 +159,67 @@ module domofon_cnn_pw_core #(
     wire a_step = (state == S_RUN) && wb_full[wb_comp_sel];
     assign tile_consumed = a_step && (pix == cfg_n_pix - 6'd1) && (kk == 2'd3);
 
-    logic         b_valid;
-    logic [5:0]   b_pix;
-    logic         b_tsel;
-    logic [1:0]   b_kk;
-    logic [255:0] b_act;
+    // ---- pipelined dot8 MAC: act read -> products -> tree -> accumulate ----
+    // The old single-cycle act->8xmult->tree->acc path was 17.7ns (didn't
+    // close 310MHz). Registering the products (DSP-friendly) and the tree
+    // sum breaks it into ~3ns stages. The S_RUN loop is pix-INNER so
+    // consecutive issues touch different acc[l][pix] entries: with MaxPix=8
+    // in flight and a 4-deep pipeline, the per-entry RMW is hazard-free
+    // (same entry revisited every 8 cycles, written back within 4).
 
+    // Stage A: register the per-lane 8-channel weight slice for this kk, and
+    // present the act address; s1_act arrives next cycle from the sync RAM.
+    logic         s1_valid;
+    logic [5:0]   s1_pix;
+    logic [1:0]   s1_kk;
+    logic [63:0]  s1_w [16];
+    logic [255:0] s1_act;
     always_ff @(posedge clk) begin
-        b_valid <= a_step;
-        b_pix   <= pix;
-        b_tsel  <= wb_comp_sel;
-        b_kk    <= kk;
-        b_act   <= act_mem[11'((32'(pix) * 32'(cfg_in_tiles)) + 32'(ict))];
+        s1_valid <= a_step;
+        s1_pix   <= pix;
+        s1_kk    <= kk;
+        for (int l = 0; l < 16; l++)
+            s1_w[l] <= wbuf[wb_comp_sel][l][kk*64 +: 64];
+        s1_act <= act_mem[11'((32'(pix) * 32'(cfg_in_tiles)) + 32'(ict))];
     end
 
-    // dot8 over the b_kk-th 8-channel slice (64 bits) of the 32-wide row
-    function automatic logic signed [31:0] dot8(input logic [63:0] w8,
-                                                input logic [63:0] a8);
-        logic signed [31:0] s;
-        s = '0;
-        for (int k = 0; k < 8; k++)
-            s += 32'(signed'(w8[k*8 +: 8])) * 32'(signed'(a8[k*8 +: 8]));
-        return s;
-    endfunction
+    // Stage 1->2: 16x8 products (registered -> pack into DSP)
+    logic         s2_valid;
+    logic [5:0]   s2_pix;
+    logic signed [15:0] s2_prod [16][8];
+    always_ff @(posedge clk) begin
+        s2_valid <= s1_valid;
+        s2_pix   <= s1_pix;
+        for (int l = 0; l < 16; l++)
+            for (int k = 0; k < 8; k++)
+                s2_prod[l][k] <= signed'(s1_w[l][k*8 +: 8])
+                               * signed'(s1_act[s1_kk*64 + k*8 +: 8]);
+    end
 
+    // Stage 2->3: per-lane 8-input adder tree (registered)
+    logic         s3_valid;
+    logic [5:0]   s3_pix;
+    logic signed [31:0] s3_sum [16];
+    always_ff @(posedge clk) begin
+        s3_valid <= s2_valid;
+        s3_pix   <= s2_pix;
+        for (int l = 0; l < 16; l++) begin
+            automatic logic signed [31:0] t = '0;
+            for (int k = 0; k < 8; k++) t += 32'(s2_prod[l][k]);
+            s3_sum[l] <= t;
+        end
+    end
+
+    // Stage 3->4: accumulate
     logic signed [31:0] acc [16][MaxPix];
-
     always_ff @(posedge clk) begin
         if (state == S_IDLE || state == S_WAIT) begin
             for (int l = 0; l < 16; l++)
                 for (int p = 0; p < MaxPix; p++)
                     acc[l][p] <= '0;
-        end else if (b_valid) begin
-            // consecutive kk target the same (l, b_pix) one cycle apart, so
-            // the RMW accumulation is race-free
+        end else if (s3_valid) begin
             for (int l = 0; l < 16; l++)
-                acc[l][b_pix] <= acc[l][b_pix]
-                    + dot8(wbuf[b_tsel][l][b_kk*64 +: 64], b_act[b_kk*64 +: 64]);
+                acc[l][s3_pix] <= acc[l][s3_pix] + s3_sum[l];
         end
     end
 
@@ -310,13 +334,18 @@ module domofon_cnn_pw_core #(
                     end
                 end
                 S_RUN: begin
+                    // pix INNER, kk middle, ict outer -- pix-inner keeps
+                    // MaxPix distinct acc entries in flight so the deeper
+                    // MAC pipeline never has a read-after-write hazard.
                     if (a_step) begin
-                        if (kk != 2'd3) begin
-                            kk <= kk + 2'd1;   // more 8-slices of this ic tile
+                        if (pix != cfg_n_pix - 6'd1) begin
+                            pix <= pix + 6'd1;
                         end else begin
-                            kk <= '0;
-                            if (pix == cfg_n_pix - 6'd1) begin
-                                pix <= '0;
+                            pix <= '0;
+                            if (kk != 2'd3) begin
+                                kk <= kk + 2'd1;
+                            end else begin
+                                kk <= '0;
                                 wb_comp_sel <= ~wb_comp_sel;
                                 if (ict == cfg_in_tiles - 12'd1) begin
                                     ict   <= '0;
@@ -324,8 +353,6 @@ module domofon_cnn_pw_core #(
                                 end else begin
                                     ict <= ict + 12'd1;
                                 end
-                            end else begin
-                                pix <= pix + 6'd1;
                             end
                         end
                     end
