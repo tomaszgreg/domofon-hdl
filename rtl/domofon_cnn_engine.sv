@@ -160,43 +160,94 @@ module domofon_cnn_engine (
     logic [31:0] fc_word_idx;
     logic        collect_reset;
 
+    // 3-stage collect pipeline: the output byte address needs a multiply
+    // (gpix*out_cpad, and for dw also y*d_out_w) which -- combined with the
+    // adds and the of_addr RAM write in one cycle -- was the 17.6ns critical
+    // path. Split each multiply into its own registered stage. Outputs are
+    // sparse (>=1 cycle apart in the serial drains) so the added latency is
+    // free; S_NEXT waits for the pipeline to drain via collect_busy.
+    // mode: 0 = pw int8 (16B half-word), 1 = dw (full 32B), 2 = fc (full 32B)
+    logic        c1_valid, c2_valid, c3_valid;
+    logic [1:0]  c1_mode, c2_mode, c3_mode;
+    logic [255:0] c1_data, c2_data, c3_data;
+    logic [31:0] c1_gpix, c2_byteoff;
+    logic [31:0] c1_oct, c1_tile, c1_fcidx;
+    logic [31:0] c3_addr, c3_strb;
+    wire         collect_busy = c1_valid | c2_valid | c3_valid;
+
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             of_wr <= '0;
             fc_stage_cnt <= '0;
             fc_word_idx <= '0;
-        end else if (collect_reset) begin
-            of_wr <= '0;
-            fc_stage_cnt <= '0;
-            fc_word_idx <= '0;
-        end else if (pw_out_valid && !pw_raw) begin
-            automatic logic [31:0] gpix = blk_base_pix + 32'(pw_out_pix);
-            automatic logic [31:0] byteoff = gpix * out_cpad + 32'(pw_out_oct) * 16;
-            of_addr[of_wr[5:0]] <= cur_dst_base + {byteoff[31:5], 5'b0};
-            of_strb[of_wr[5:0]] <= byteoff[4] ? 32'hFFFF_0000 : 32'h0000_FFFF;
-            of_data[of_wr[5:0]] <= byteoff[4] ? {pw_out_q, 128'd0} : {128'd0, pw_out_q};
-            of_wr <= of_wr + 7'd1;
-        end else if (pw_out_valid && pw_raw) begin
-            fc_stage[fc_stage_cnt] <= pw_out_raw;
-            if (fc_stage_cnt == 3'd7) begin
-                automatic logic [255:0] wdata;
-                for (int i = 0; i < 7; i++) wdata[i*32 +: 32] = fc_stage[i];
-                wdata[7*32 +: 32] = pw_out_raw;
-                of_addr[of_wr[5:0]] <= cur_dst_base + fc_word_idx * 32;
-                of_strb[of_wr[5:0]] <= 32'hFFFF_FFFF;
-                of_data[of_wr[5:0]] <= wdata;
-                of_wr <= of_wr + 7'd1;
-                fc_word_idx <= fc_word_idx + 32'd1;
+            c1_valid <= 1'b0; c2_valid <= 1'b0; c3_valid <= 1'b0;
+        end else begin
+            c1_valid <= 1'b0;
+            if (collect_reset) begin
+                of_wr <= '0;
                 fc_stage_cnt <= '0;
+                fc_word_idx <= '0;
+                c1_valid <= 1'b0; c2_valid <= 1'b0; c3_valid <= 1'b0;
             end else begin
-                fc_stage_cnt <= fc_stage_cnt + 3'd1;
+                // ---- input stage: gather outputs, one mult (dw gpix) ----
+                if (pw_out_valid && !pw_raw) begin
+                    c1_valid <= 1'b1;
+                    c1_mode  <= 2'd0;
+                    c1_gpix  <= blk_base_pix + 32'(pw_out_pix);
+                    c1_oct   <= 32'(pw_out_oct);
+                    c1_data  <= {128'd0, pw_out_q};   // half-word placed in c2
+                end else if (pw_out_valid && pw_raw) begin
+                    fc_stage[fc_stage_cnt] <= pw_out_raw;
+                    if (fc_stage_cnt == 3'd7) begin
+                        for (int i = 0; i < 7; i++) c1_data[i*32 +: 32] <= fc_stage[i];
+                        c1_data[7*32 +: 32] <= pw_out_raw;
+                        c1_valid <= 1'b1;
+                        c1_mode  <= 2'd2;
+                        c1_fcidx <= fc_word_idx;
+                        fc_word_idx <= fc_word_idx + 32'd1;
+                        fc_stage_cnt <= '0;
+                    end else begin
+                        fc_stage_cnt <= fc_stage_cnt + 3'd1;
+                    end
+                end else if (dw_out_valid) begin
+                    c1_valid <= 1'b1;
+                    c1_mode  <= 2'd1;
+                    c1_gpix  <= 32'(dw_out_y) * d_out_w + 32'(dw_out_x);
+                    c1_tile  <= cur_tile;
+                    c1_data  <= dw_out_data;
+                end
+
+                // ---- stage 2: second mult (gpix*out_cpad) -> byteoff ----
+                c2_valid <= c1_valid;
+                c2_mode  <= c1_mode;
+                c2_data  <= c1_data;
+                unique case (c1_mode)
+                    2'd0: c2_byteoff <= c1_gpix * out_cpad + c1_oct * 32'd16;
+                    2'd1: c2_byteoff <= c1_gpix * out_cpad + c1_tile * 32'd32;
+                    default: c2_byteoff <= c1_fcidx * 32'd32; // fc: shift only
+                endcase
+
+                // ---- stage 3: form address + strobe/data placement ----
+                c3_valid <= c2_valid;
+                c3_mode  <= c2_mode;
+                if (c2_mode == 2'd0) begin
+                    c3_addr <= cur_dst_base + {c2_byteoff[31:5], 5'b0};
+                    c3_strb <= c2_byteoff[4] ? 32'hFFFF_0000 : 32'h0000_FFFF;
+                    c3_data <= c2_byteoff[4] ? {c2_data[127:0], 128'd0} : c2_data;
+                end else begin
+                    c3_addr <= cur_dst_base + c2_byteoff;
+                    c3_strb <= 32'hFFFF_FFFF;
+                    c3_data <= c2_data;
+                end
+
+                // ---- push into the output FIFO ----
+                if (c3_valid) begin
+                    of_addr[of_wr[5:0]] <= c3_addr;
+                    of_strb[of_wr[5:0]] <= c3_strb;
+                    of_data[of_wr[5:0]] <= c3_data;
+                    of_wr <= of_wr + 7'd1;
+                end
             end
-        end else if (dw_out_valid) begin
-            automatic logic [31:0] gpix = 32'(dw_out_y) * d_out_w + 32'(dw_out_x);
-            of_addr[of_wr[5:0]] <= cur_dst_base + gpix * out_cpad + cur_tile * 32;
-            of_strb[of_wr[5:0]] <= 32'hFFFF_FFFF;
-            of_data[of_wr[5:0]] <= dw_out_data;
-            of_wr <= of_wr + 7'd1;
         end
     end
 
@@ -589,10 +640,11 @@ module domofon_cnn_engine (
 
                 // ---------------- next layer ----------------
                 S_NEXT: begin
-                    // let the write FIFO fully drain -- including posted
-                    // writes still awaiting B responses -- before switching
-                    // layers (the next layer reads what this one wrote)
-                    if (of_empty && !req_valid && mem_wr_idle) begin
+                    // let the collect pipeline AND the write FIFO fully drain
+                    // -- including posted writes still awaiting B responses --
+                    // before switching layers (the next layer reads what this
+                    // one wrote)
+                    if (!collect_busy && of_empty && !req_valid && mem_wr_idle) begin
                         if (32'(layer) + 1 >= n_layers) begin
                             state <= S_DONE;
                         end else begin
