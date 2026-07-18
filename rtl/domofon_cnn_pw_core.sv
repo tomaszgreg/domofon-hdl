@@ -79,11 +79,24 @@ module domofon_cnn_pw_core #(
             act_mem[act_waddr] <= act_wdata;
     end
 
+    // Whole-layer requant params (up to 1024 out channels) live in an M20K
+    // with a REGISTERED read -- a combinational-read [1024]x97 register
+    // array cost ~92k registers (the design's single biggest register hog).
+    // Before each oc tile's drain, the 16 params for that tile are copied
+    // into the small par_cur[] register array (see S_FLUSH load loop).
     logic [96:0] par_mem [1024];
+    logic [96:0] par_q;
+    logic [4:0]  pl;             // par_cur load counter (declared early for par_raddr)
+    logic [6:0]  oct;            // (declared here so par_raddr can use it)
+    // combinational read address so par_q has exactly one cycle of latency
+    wire [9:0]   par_raddr = 10'(32'(oct) * 32'd16 + 32'(pl));
     always_ff @(posedge clk) begin
         if (par_we)
             par_mem[par_waddr] <= par_wdata;
+        par_q <= par_mem[par_raddr];
     end
+
+    logic [96:0] par_cur [16];   // current oc tile's 16 requant params
 
     // ------------------------------------------------------------------
     // main FSM state (declared before first use in the weight buffer)
@@ -133,7 +146,7 @@ module domofon_cnn_pw_core #(
     // ------------------------------------------------------------------
     // MAC pipeline: A (issue/address) -> B (data/accumulate)
     // ------------------------------------------------------------------
-    logic [6:0]  oct;
+    // oct declared earlier (near par_raddr)
     logic [11:0] ict;
     logic [5:0]  pix;
     logic [1:0]  kk;                 // 8-wide MAC sub-step (0..3 covers 32 in)
@@ -199,7 +212,7 @@ module domofon_cnn_pw_core #(
     logic [96:0] rq_par_sel;
     logic signed [31:0] rq_mac;
     always_comb begin
-        rq_par_sel = par_mem[10'(32'(oct) * 32'd16 + 32'(dlane))];
+        rq_par_sel = par_cur[dlane[3:0]];
         rq_mac     = acc[dlane[3:0]][dpix];
     end
     logic        rq_ov;
@@ -276,6 +289,7 @@ module domofon_cnn_pw_core #(
             ict   <= '0;
             pix   <= '0;
             kk    <= '0;
+            pl    <= '0;
             dpix  <= '0;
             dlane <= '0;
             wb_comp_sel <= 1'b0;
@@ -317,10 +331,20 @@ module domofon_cnn_pw_core #(
                     end
                 end
                 S_FLUSH: begin
-                    // last MAC retires (B stage) and rq_par loads
-                    dpix  <= '0;
-                    dlane <= '0;
-                    state <= S_DRAIN;
+                    // copy this oc tile's 16 requant params from the par_mem
+                    // RAM (registered read, 1-cycle latency) into par_cur[]
+                    // before draining. pl 0..16: present addr at pl, capture
+                    // par_q into par_cur[pl-1] one cycle later.
+                    if (pl != 5'd0)
+                        par_cur[pl - 5'd1] <= par_q;
+                    if (pl == 5'd16) begin
+                        pl    <= '0;
+                        dpix  <= '0;
+                        dlane <= '0;
+                        state <= S_DRAIN;
+                    end else begin
+                        pl <= pl + 5'd1;
+                    end
                 end
                 S_DRAIN: begin
                     if (cfg_raw_out) begin
@@ -328,8 +352,7 @@ module domofon_cnn_pw_core #(
                         // raw mode still owes the bias add (requant, which
                         // normally applies it, is bypassed) -- format §4
                         raw_data  <= 32'(acc[dlane[3:0]][dpix]
-                                         + signed'(par_mem[10'(32'(oct)*32'd16
-                                                   + 32'(dlane))][96:65]));
+                                         + signed'(par_cur[dlane[3:0]][96:65]));
                         raw_pix   <= dpix;
                         raw_lane  <= dlane;
                         raw_oct   <= oct;
