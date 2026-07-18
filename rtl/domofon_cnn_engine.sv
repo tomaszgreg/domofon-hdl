@@ -41,8 +41,15 @@ module domofon_cnn_engine (
     output logic [31:0]  req_addr,
     output logic [255:0] req_wdata,
     output logic [31:0]  req_wstrb,
+    // sequential-stream hint: the next reads will be consecutive 32B words
+    // (lets an AXI adapter prefetch in bursts; pure hint, correctness never
+    // depends on it)
+    output logic         req_seq_hint,
     input  wire          resp_valid,
-    input  wire [255:0]  resp_data
+    input  wire [255:0]  resp_data,
+    // all posted writes have completed (B responses in); the sequencer
+    // waits for this before switching layers (read-after-write ordering)
+    input  wire          mem_wr_idle
 );
 
     // ------------------------------------------------------------------
@@ -251,6 +258,16 @@ module domofon_cnn_engine (
         S_NEXT, S_DONE
     } state_e;
     state_e state;
+
+    // sequential prefetch hint: everything the sequencer reads is a
+    // consecutive run except the DW pixel feed with channel stride
+    // (in_tiles > 1); the first dw layer (32ch) is fully sequential.
+    always_comb begin
+        case (state)
+            D_FEED_RD, D_FEED_PUSH: req_seq_hint = (in_tiles == 32'd1);
+            default:                req_seq_hint = 1'b1;
+        endcase
+    end
 
     logic [31:0] cnt;            // generic loop counter
     logic [31:0] blk, n_blocks;
@@ -572,8 +589,10 @@ module domofon_cnn_engine (
 
                 // ---------------- next layer ----------------
                 S_NEXT: begin
-                    // let the write FIFO fully drain before switching layers
-                    if (of_empty && !req_valid) begin
+                    // let the write FIFO fully drain -- including posted
+                    // writes still awaiting B responses -- before switching
+                    // layers (the next layer reads what this one wrote)
+                    if (of_empty && !req_valid && mem_wr_idle) begin
                         if (32'(layer) + 1 >= n_layers) begin
                             state <= S_DONE;
                         end else begin
