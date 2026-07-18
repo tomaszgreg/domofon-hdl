@@ -301,7 +301,7 @@ module domofon_cnn_engine (
     // sequencer FSM
     // ------------------------------------------------------------------
     typedef enum logic [4:0] {
-        S_IDLE, S_HDR, S_DESC_LO, S_DESC_HI, S_DERIVE,
+        S_IDLE, S_HDR, S_DESC_LO, S_DESC_HI, S_DERIVE, S_DERIVE2, S_DERIVE3,
         P_PAR_RD, P_PAR_W,
         P_BLK, P_ACT_RD, P_ACT_W, P_GO, P_W_RD, P_W_PUSH, P_WAIT,
         D_TILE, D_PAR_RD, D_PAR_W, D_GO, D_W_RD, D_W_PUSH,
@@ -321,6 +321,7 @@ module domofon_cnn_engine (
     end
 
     logic [31:0] cnt;            // generic loop counter
+    logic [31:0] dv_ihw, dv_npx, dv_icp, dv_np;  // S_DERIVE staged products
     logic [31:0] blk, n_blocks;
     logic [31:0] act_pix, act_tile;
     logic [31:0] woff, wbytes;
@@ -398,22 +399,32 @@ module domofon_cnn_engine (
                         state <= S_DERIVE;
                     end
                 end
-                S_DERIVE: begin
-                    automatic logic [31:0] icp;
-                    automatic logic [31:0] npx;
+                // per-layer derived values -- split across 3 cycles so the
+                // chained multiplies (FC: d_in_c*d_in_h*d_in_w; conv:
+                // d_out_h*d_out_w) don't form one ~6.6ns path. This runs once
+                // per layer (28x/inference), so the extra cycles are free.
+                S_DERIVE: begin        // stage 1: first-level products
+                    dv_ihw <= d_in_h * d_in_w;      // FC inner (x d_in_c next)
+                    dv_npx <= d_out_h * d_out_w;     // conv pixel count
+                    state  <= S_DERIVE2;
+                end
+                S_DERIVE2: begin       // stage 2: finish icp/npx (one mult)
                     if (d_kind == 2'd2) begin
-                        icp = d_in_c * d_in_h * d_in_w;
-                        npx = 32'd1;
+                        dv_icp <= d_in_c * dv_ihw;
+                        dv_np  <= 32'd1;
                     end else begin
-                        icp = ((d_in_c + 31) / 32) * 32;
-                        npx = d_out_h * d_out_w;
+                        dv_icp <= ((d_in_c + 31) / 32) * 32;
+                        dv_np  <= dv_npx;
                     end
-                    in_cpad  <= icp;
-                    in_tiles <= icp / 32;
+                    state <= S_DERIVE3;
+                end
+                S_DERIVE3: begin       // stage 3: shifts/masks + dispatch
+                    in_cpad  <= dv_icp;
+                    in_tiles <= dv_icp / 32;
                     out_cpad <= ((d_out_c + 31) / 32) * 32;
                     oc_tiles <= (d_out_c + 15) / 16;
-                    n_pix_total <= npx;
-                    n_blocks <= (npx + 7) / 8;   // pixel block = 8
+                    n_pix_total <= dv_np;
+                    n_blocks <= (dv_np + 7) / 8;   // pixel block = 8
                     cur_src_base <= buf_base(d_src);
                     cur_dst_base <= buf_base(d_dst);
                     cnt <= '0;
@@ -425,7 +436,7 @@ module domofon_cnn_engine (
                         cur_tile <= '0;
                         state <= D_TILE;
                     end else begin
-                        pw_in_tiles  <= 12'(icp / 32);
+                        pw_in_tiles  <= 12'(dv_icp / 32);
                         pw_out_tiles <= 7'((d_out_c + 15) / 16);
                         pw_raw <= (d_kind == 2'd2);
                         rd_addr <= cfg_blob_base + d_paddr;
