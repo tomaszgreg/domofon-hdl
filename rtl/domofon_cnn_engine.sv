@@ -362,7 +362,7 @@ module domofon_cnn_engine (
                     out_cpad <= ((d_out_c + 31) / 32) * 32;
                     oc_tiles <= (d_out_c + 15) / 16;
                     n_pix_total <= npx;
-                    n_blocks <= (npx + 31) / 32;
+                    n_blocks <= (npx + 7) / 8;   // pixel block = 8
                     cur_src_base <= buf_base(d_src);
                     cur_dst_base <= buf_base(d_dst);
                     cnt <= '0;
@@ -412,13 +412,13 @@ module domofon_cnn_engine (
                     end
                 end
                 P_BLK: begin
-                    np <= (blk == n_blocks - 1 && (n_pix_total % 32) != 0)
-                          ? (n_pix_total % 32) : 32;
-                    blk_base_pix <= blk * 32;
+                    np <= (blk == n_blocks - 1 && (n_pix_total % 8) != 0)
+                          ? (n_pix_total % 8) : 8;
+                    blk_base_pix <= blk * 8;
                     act_pix <= '0;
                     act_tile <= '0;
                     state <= P_ACT_RD;
-                    rd_addr <= cur_src_base + (blk * 32) * in_cpad;
+                    rd_addr <= cur_src_base + (blk * 8) * in_cpad;
                     rd_req <= 1'b1;
                 end
                 P_ACT_RD: begin

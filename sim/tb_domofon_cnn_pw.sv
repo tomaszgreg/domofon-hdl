@@ -84,7 +84,7 @@ module tb_domofon_cnn_pw;
         int unsigned n_blocks, blk, np, gpix;
         int unsigned wbytes;
 
-        n_blocks = (n_total_pix + 31) / 32;
+        n_blocks = (n_total_pix + 7) / 8;
         wbytes = oc_tiles * in_tiles * 512;
 
         // preload the whole layer's chparams once
@@ -104,13 +104,13 @@ module tb_domofon_cnn_pw;
         par_we = 0;
 
         for (blk = 0; blk < n_blocks; blk++) begin
-            np = (blk == n_blocks - 1 && (n_total_pix % 32) != 0)
-                 ? (n_total_pix % 32) : 32;
+            np = (blk == n_blocks - 1 && (n_total_pix % 8) != 0)
+                 ? (n_total_pix % 8) : 8;
             if (cfg_raw_out) np = 1;
 
             // activations for this block
             for (int p = 0; p < np; p++) begin
-                gpix = blk * 32 + p;
+                gpix = blk * 8 + p;
                 for (int t = 0; t < in_tiles; t++) begin
                     automatic logic [255:0] word = '0;
                     for (int b = 0; b < 32; b++)
@@ -192,7 +192,7 @@ module tb_domofon_cnn_pw;
 
     // track block base: bump on each done
     always @(posedge clk)
-        if (done) cur_block_base <= cur_block_base + 32;
+        if (done) cur_block_base <= cur_block_base + 8;
 
     initial begin
         string blob_path, gold_dir, tmp;

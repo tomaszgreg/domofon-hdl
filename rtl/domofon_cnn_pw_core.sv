@@ -28,7 +28,7 @@
 `default_nettype none
 
 module domofon_cnn_pw_core #(
-    parameter int MaxPix = 32
+    parameter int MaxPix = 8
 ) (
     input  wire         clk,
     input  wire         rst_n,
