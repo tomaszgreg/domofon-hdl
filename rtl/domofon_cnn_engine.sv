@@ -322,6 +322,13 @@ module domofon_cnn_engine (
 
     logic [31:0] cnt;            // generic loop counter
     logic [31:0] dv_ihw, dv_npx, dv_icp, dv_np;  // S_DERIVE staged products
+    // incremental PW read addressing (avoids per-block/pixel address mults
+    // on the timing-critical rd_addr path)
+    logic [31:0] in_cpad8;       // block stride in bytes = in_cpad << 3
+    logic [31:0] wtiles;         // oc_tiles * in_tiles (for wbytes)
+    logic [31:0] blk_src_base;   // byte addr of current pixel block's row 0
+    logic [31:0] pix_src_base;   // byte addr of current pixel's tile 0
+    logic [31:0] act_row;        // SRAM word base for current pixel = pix*in_tiles
     logic [31:0] blk, n_blocks;
     logic [31:0] act_pix, act_tile;
     logic [31:0] woff, wbytes;
@@ -427,6 +434,9 @@ module domofon_cnn_engine (
                     n_blocks <= (dv_np + 7) / 8;   // pixel block = 8
                     cur_src_base <= buf_base(d_src);
                     cur_dst_base <= buf_base(d_dst);
+                    in_cpad8 <= dv_icp << 3;              // block byte stride
+                    wtiles   <= ((d_out_c + 15) / 16) * (dv_icp / 32);
+                    blk_src_base <= buf_base(d_src);      // first block at row 0
                     cnt <= '0;
                     par_odd <= 1'b0;
                     if (d_kind == 2'd1) begin
@@ -476,11 +486,13 @@ module domofon_cnn_engine (
                 P_BLK: begin
                     np <= (blk == n_blocks - 1 && (n_pix_total % 8) != 0)
                           ? (n_pix_total % 8) : 8;
-                    blk_base_pix <= blk * 8;
+                    blk_base_pix <= blk * 8;              // blk<<3, shift
                     act_pix <= '0;
                     act_tile <= '0;
+                    act_row <= '0;
+                    pix_src_base <= blk_src_base;         // incremental, no mult
                     state <= P_ACT_RD;
-                    rd_addr <= cur_src_base + (blk * 8) * in_cpad;
+                    rd_addr <= blk_src_base;
                     rd_req <= 1'b1;
                 end
                 P_ACT_RD: begin
@@ -491,7 +503,7 @@ module domofon_cnn_engine (
                 end
                 P_ACT_W: begin
                     pw_act_we <= 1'b1;
-                    pw_act_waddr <= 11'(act_pix * in_tiles + act_tile);
+                    pw_act_waddr <= 11'(act_row + act_tile);   // incremental
                     pw_act_wdata <= rd_data;
                     if (act_tile + 1 >= in_tiles) begin
                         act_tile <= '0;
@@ -499,8 +511,9 @@ module domofon_cnn_engine (
                             state <= P_GO;
                         end else begin
                             act_pix <= act_pix + 32'd1;
-                            rd_addr <= cur_src_base
-                                       + (blk_base_pix + act_pix + 32'd1) * in_cpad;
+                            act_row <= act_row + in_tiles;         // += stride
+                            pix_src_base <= pix_src_base + in_cpad; // += stride
+                            rd_addr <= pix_src_base + in_cpad;
                             rd_req <= 1'b1;
                             state <= P_ACT_RD;
                         end
@@ -515,7 +528,7 @@ module domofon_cnn_engine (
                     pw_n_pix <= 6'(np);
                     pw_start <= 1'b1;
                     woff <= '0;
-                    wbytes <= oc_tiles * in_tiles * 512;
+                    wbytes <= wtiles << 9;   // oc_tiles*in_tiles*512, precomputed
                     rd_addr <= cfg_blob_base + d_waddr;
                     rd_req <= 1'b1;
                     state <= P_W_RD;
@@ -547,6 +560,7 @@ module domofon_cnn_engine (
                             state <= S_NEXT;
                         end else begin
                             blk <= blk + 32'd1;
+                            blk_src_base <= blk_src_base + in_cpad8; // += stride
                             state <= P_BLK;
                         end
                     end

@@ -196,18 +196,29 @@ module domofon_cnn_pw_core #(
                                * signed'(s1_act[s1_kk*64 + k*8 +: 8]);
     end
 
-    // Stage 2->3: per-lane 8-input adder tree (registered)
+    // Stage 2->2b: pair-sum the 8 products (8->4), registered. Splitting the
+    // adder tree keeps each stage ~half the delay so it closes 310MHz.
+    logic         s2b_valid;
+    logic [5:0]   s2b_pix;
+    logic signed [17:0] s2b_h [16][4];
+    always_ff @(posedge clk) begin
+        s2b_valid <= s2_valid;
+        s2b_pix   <= s2_pix;
+        for (int l = 0; l < 16; l++)
+            for (int j = 0; j < 4; j++)
+                s2b_h[l][j] <= 18'(s2_prod[l][2*j]) + 18'(s2_prod[l][2*j+1]);
+    end
+
+    // Stage 2b->3: 4-input tree of the pair sums (registered)
     logic         s3_valid;
     logic [5:0]   s3_pix;
     logic signed [31:0] s3_sum [16];
     always_ff @(posedge clk) begin
-        s3_valid <= s2_valid;
-        s3_pix   <= s2_pix;
-        for (int l = 0; l < 16; l++) begin
-            automatic logic signed [31:0] t = '0;
-            for (int k = 0; k < 8; k++) t += 32'(s2_prod[l][k]);
-            s3_sum[l] <= t;
-        end
+        s3_valid <= s2b_valid;
+        s3_pix   <= s2b_pix;
+        for (int l = 0; l < 16; l++)
+            s3_sum[l] <= (32'(s2b_h[l][0]) + 32'(s2b_h[l][1]))
+                       + (32'(s2b_h[l][2]) + 32'(s2b_h[l][3]));
     end
 
     // Stage 3->4: accumulate
