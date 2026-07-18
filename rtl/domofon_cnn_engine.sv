@@ -339,6 +339,8 @@ module domofon_cnn_engine (
     logic [31:0] blk_src_base;   // byte addr of current pixel block's row 0
     logic [31:0] pix_src_base;   // byte addr of current pixel's tile 0
     logic [31:0] act_row;        // SRAM word base for current pixel = pix*in_tiles
+    logic [31:0] dw_npix;        // d_in_h*d_in_w (dw feed pixel count)
+    logic [31:0] feed_addr;      // byte addr of current dw feed pixel
     logic [31:0] blk, n_blocks;
     logic [31:0] act_pix, act_tile;
     logic [31:0] woff, wbytes;
@@ -453,6 +455,7 @@ module domofon_cnn_engine (
                         dw_in_w <= 8'(d_in_w);
                         dw_in_h <= 8'(d_in_h);
                         dw_stride2 <= (d_stride == 32'd2);
+                        dw_npix <= dv_ihw;        // d_in_h*d_in_w, precomputed
                         cur_tile <= '0;
                         state <= D_TILE;
                     end else begin
@@ -629,6 +632,7 @@ module domofon_cnn_engine (
                         dw_w_valid <= 1'b0;
                         if (cnt + 1 >= 16) begin
                             feed_pix <= '0;
+                            feed_addr <= cur_src_base + cur_tile * 32; // cur_tile<<5
                             rd_addr <= cur_src_base + cur_tile * 32;
                             rd_req <= 1'b1;
                             state <= D_FEED_RD;
@@ -651,12 +655,12 @@ module domofon_cnn_engine (
                 D_FEED_PUSH: begin
                     if (dw_a_valid && dw_a_ready) begin
                         dw_a_valid <= 1'b0;
-                        if (feed_pix + 1 >= d_in_h * d_in_w) begin
+                        if (feed_pix + 1 >= dw_npix) begin
                             state <= D_WAIT;
                         end else begin
                             feed_pix <= feed_pix + 32'd1;
-                            rd_addr <= cur_src_base + (feed_pix + 32'd1) * in_cpad
-                                       + cur_tile * 32;
+                            feed_addr <= feed_addr + in_cpad;   // += stride
+                            rd_addr <= feed_addr + in_cpad;
                             rd_req <= 1'b1;
                             state <= D_FEED_RD;
                         end
