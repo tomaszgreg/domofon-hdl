@@ -39,15 +39,30 @@ module domofon_cnn_requant (
     logic signed [16:0] m_s1;
     logic        [5:0]  sh_s1;
 
+    // S0a: bias add only (splitting add from the sign-select+mux keeps each
+    // ~half the delay so requant closes 310MHz). Carries m/sh candidates.
+    logic               v_s0;
+    logic signed [32:0] acc_s0;
+    logic        [15:0] mp_s0;
+    logic signed [16:0] mn_s0;
+    logic        [5:0]  shp_s0, shn_s0;
     always_ff @(posedge clk) begin
-        v_s1   <= in_valid;
-        acc_s1 <= 33'(mac_sum) + 33'(bias);
-        if ((33'(mac_sum) + 33'(bias)) >= 0) begin
-            m_s1  <= {1'b0, m_pos};
-            sh_s1 <= sh_pos;
+        v_s0   <= in_valid;
+        acc_s0 <= 33'(mac_sum) + 33'(bias);
+        mp_s0  <= m_pos;  mn_s0 <= m_neg;
+        shp_s0 <= sh_pos; shn_s0 <= sh_neg;
+    end
+
+    // S0b: sign select
+    always_ff @(posedge clk) begin
+        v_s1   <= v_s0;
+        acc_s1 <= acc_s0;
+        if (acc_s0 >= 0) begin
+            m_s1  <= {1'b0, mp_s0};
+            sh_s1 <= shp_s0;
         end else begin
-            m_s1  <= m_neg;
-            sh_s1 <= sh_neg;
+            m_s1  <= mn_s0;
+            sh_s1 <= shn_s0;
         end
     end
 

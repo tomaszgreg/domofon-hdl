@@ -157,17 +157,17 @@ module domofon_cnn_dw_core #(
     );
 
     // lane index + coords follow the issue through the 3-stage requant pipe
-    logic [4:0] lane_d [3];
-    logic [7:0] dx_d [3], dy_d [3];
+    logic [4:0] lane_d [4];
+    logic [7:0] dx_d [4], dy_d [4];
     always_ff @(posedge clk) begin
-        lane_d[0] <= dl[4:0]; lane_d[1] <= lane_d[0]; lane_d[2] <= lane_d[1];
-        dx_d[0] <= cx; dx_d[1] <= dx_d[0]; dx_d[2] <= dx_d[1];
-        dy_d[0] <= cy; dy_d[1] <= dy_d[0]; dy_d[2] <= dy_d[1];
+        lane_d[0] <= dl[4:0]; lane_d[1] <= lane_d[0]; lane_d[2] <= lane_d[1]; lane_d[3] <= lane_d[2];
+        dx_d[0] <= cx; dx_d[1] <= dx_d[0]; dx_d[2] <= dx_d[1]; dx_d[3] <= dx_d[2];
+        dy_d[0] <= cy; dy_d[1] <= dy_d[0]; dy_d[2] <= dy_d[1]; dy_d[3] <= dy_d[2];
     end
 
     logic [255:0] out_asm;
     always_ff @(posedge clk) begin
-        if (rq_ov) out_asm[lane_d[2]*8 +: 8] <= rq_oq;
+        if (rq_ov) out_asm[lane_d[3]*8 +: 8] <= rq_oq;
     end
 
     // requant pipe occupancy: S_DONE must not finish while beats in flight
@@ -186,11 +186,11 @@ module domofon_cnn_dw_core #(
         if (!rst_n) out_valid <= 1'b0;
         else begin
             out_valid <= 1'b0;
-            if (rq_ov && lane_d[2] == 5'd31) begin
+            if (rq_ov && lane_d[3] == 5'd31) begin
                 out_valid <= 1'b1;
                 out_data  <= {rq_oq, out_asm[247:0]}; // include lane 31 now
-                out_x     <= dx_d[2];
-                out_y     <= dy_d[2];
+                out_x     <= dx_d[3];
+                out_y     <= dy_d[3];
             end
         end
     end

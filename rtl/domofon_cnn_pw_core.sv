@@ -260,18 +260,18 @@ module domofon_cnn_pw_core #(
     );
 
     // lane/coord tags follow the issue through the 3-stage requant pipe
-    logic [3:0] lane_d [3];
-    logic [5:0] pix_d [3];
-    logic [6:0] oct_d [3];
+    logic [3:0] lane_d [4];
+    logic [5:0] pix_d [4];
+    logic [6:0] oct_d [4];
     always_ff @(posedge clk) begin
-        lane_d[0] <= dlane[3:0]; lane_d[1] <= lane_d[0]; lane_d[2] <= lane_d[1];
-        pix_d[0]  <= dpix;       pix_d[1]  <= pix_d[0];  pix_d[2]  <= pix_d[1];
-        oct_d[0]  <= oct;        oct_d[1]  <= oct_d[0];  oct_d[2]  <= oct_d[1];
+        lane_d[0] <= dlane[3:0]; lane_d[1] <= lane_d[0]; lane_d[2] <= lane_d[1]; lane_d[3] <= lane_d[2];
+        pix_d[0]  <= dpix;       pix_d[1]  <= pix_d[0];  pix_d[2]  <= pix_d[1];  pix_d[3]  <= pix_d[2];
+        oct_d[0]  <= oct;        oct_d[1]  <= oct_d[0];  oct_d[2]  <= oct_d[1];  oct_d[3]  <= oct_d[2];
     end
 
     logic [127:0] out_asm;
     always_ff @(posedge clk) begin
-        if (rq_ov) out_asm[lane_d[2]*8 +: 8] <= rq_oq;
+        if (rq_ov) out_asm[lane_d[3]*8 +: 8] <= rq_oq;
     end
 
     // raw (FC) output path registers (unchanged: no requant)
@@ -303,11 +303,11 @@ module domofon_cnn_pw_core #(
         if (!rst_n) int8_valid <= 1'b0;
         else begin
             int8_valid <= 1'b0;
-            if (rq_ov && lane_d[2] == 4'd15) begin
+            if (rq_ov && lane_d[3] == 4'd15) begin
                 int8_valid <= 1'b1;
                 int8_data  <= {rq_oq, out_asm[119:0]};
-                int8_pix   <= pix_d[2];
-                int8_oct   <= oct_d[2];
+                int8_pix   <= pix_d[3];
+                int8_oct   <= oct_d[3];
             end
         end
     end

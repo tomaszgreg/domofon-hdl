@@ -167,27 +167,28 @@ module domofon_cnn_engine (
     // sparse (>=1 cycle apart in the serial drains) so the added latency is
     // free; S_NEXT waits for the pipeline to drain via collect_busy.
     // mode: 0 = pw int8 (16B half-word), 1 = dw (full 32B), 2 = fc (full 32B)
-    logic        c1_valid, c2_valid, c3_valid;
-    logic [1:0]  c1_mode, c2_mode, c3_mode;
-    logic [255:0] c1_data, c2_data, c3_data;
-    logic [31:0] c1_gpix, c2_byteoff;
+    logic        c1_valid, c1b_valid, c2_valid, c3_valid;
+    logic [1:0]  c1_mode, c1b_mode, c2_mode, c3_mode;
+    logic [255:0] c1_data, c1b_data, c2_data, c3_data;
+    logic [31:0] c1_gpix, c1b_mul, c2_byteoff;
     logic [31:0] c1_oct, c1_tile, c1_fcidx;
+    logic [31:0] c1b_oct, c1b_tile, c1b_fcidx;
     logic [31:0] c3_addr, c3_strb;
-    wire         collect_busy = c1_valid | c2_valid | c3_valid;
+    wire         collect_busy = c1_valid | c1b_valid | c2_valid | c3_valid;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             of_wr <= '0;
             fc_stage_cnt <= '0;
             fc_word_idx <= '0;
-            c1_valid <= 1'b0; c2_valid <= 1'b0; c3_valid <= 1'b0;
+            c1_valid <= 1'b0; c1b_valid <= 1'b0; c2_valid <= 1'b0; c3_valid <= 1'b0;
         end else begin
             c1_valid <= 1'b0;
             if (collect_reset) begin
                 of_wr <= '0;
                 fc_stage_cnt <= '0;
                 fc_word_idx <= '0;
-                c1_valid <= 1'b0; c2_valid <= 1'b0; c3_valid <= 1'b0;
+                c1_valid <= 1'b0; c1b_valid <= 1'b0; c2_valid <= 1'b0; c3_valid <= 1'b0;
             end else begin
                 // ---- input stage: gather outputs, one mult (dw gpix) ----
                 if (pw_out_valid && !pw_raw) begin
@@ -217,14 +218,23 @@ module domofon_cnn_engine (
                     c1_data  <= dw_out_data;
                 end
 
-                // ---- stage 2: second mult (gpix*out_cpad) -> byteoff ----
-                c2_valid <= c1_valid;
-                c2_mode  <= c1_mode;
-                c2_data  <= c1_data;
-                unique case (c1_mode)
-                    2'd0: c2_byteoff <= c1_gpix * out_cpad + c1_oct * 32'd16;
-                    2'd1: c2_byteoff <= c1_gpix * out_cpad + c1_tile * 32'd32;
-                    default: c2_byteoff <= c1_fcidx * 32'd32; // fc: shift only
+                // ---- stage 1b: the gpix*out_cpad multiply, isolated ----
+                c1b_valid <= c1_valid;
+                c1b_mode  <= c1_mode;
+                c1b_data  <= c1_data;
+                c1b_mul   <= c1_gpix * out_cpad;
+                c1b_oct   <= c1_oct;
+                c1b_tile  <= c1_tile;
+                c1b_fcidx <= c1_fcidx;
+
+                // ---- stage 2: add the (shift-only) offset -> byteoff ----
+                c2_valid <= c1b_valid;
+                c2_mode  <= c1b_mode;
+                c2_data  <= c1b_data;
+                unique case (c1b_mode)
+                    2'd0: c2_byteoff <= c1b_mul + (c1b_oct << 4);
+                    2'd1: c2_byteoff <= c1b_mul + (c1b_tile << 5);
+                    default: c2_byteoff <= c1b_fcidx << 5; // fc: shift only
                 endcase
 
                 // ---- stage 3: form address + strobe/data placement ----
