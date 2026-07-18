@@ -136,28 +136,37 @@ module domofon_cnn_pw_core #(
     logic [6:0]  oct;
     logic [11:0] ict;
     logic [5:0]  pix;
+    logic [1:0]  kk;                 // 8-wide MAC sub-step (0..3 covers 32 in)
 
+    // ONE physical 8-wide MAC per lane (16x8=128 mults, DSP-friendly),
+    // time-multiplexed over 4 sub-cycles to cover the 32 input channels of
+    // an ic tile. A full 16x32 array (512 mults) is what overflowed the
+    // A5EB013 logic; this quarters the multipliers and adder trees at ~4x
+    // the compute cycles (128 MAC/cycle @ 310MHz still ~14ms/inference).
     wire a_step = (state == S_RUN) && wb_full[wb_comp_sel];
-    assign tile_consumed = a_step && (pix == cfg_n_pix - 6'd1);
+    assign tile_consumed = a_step && (pix == cfg_n_pix - 6'd1) && (kk == 2'd3);
 
     logic         b_valid;
     logic [5:0]   b_pix;
     logic         b_tsel;
+    logic [1:0]   b_kk;
     logic [255:0] b_act;
 
     always_ff @(posedge clk) begin
         b_valid <= a_step;
         b_pix   <= pix;
         b_tsel  <= wb_comp_sel;
+        b_kk    <= kk;
         b_act   <= act_mem[11'((32'(pix) * 32'(cfg_in_tiles)) + 32'(ict))];
     end
 
-    function automatic logic signed [31:0] dot32(input logic [255:0] w_row,
-                                                 input logic [255:0] a_vec);
+    // dot8 over the b_kk-th 8-channel slice (64 bits) of the 32-wide row
+    function automatic logic signed [31:0] dot8(input logic [63:0] w8,
+                                                input logic [63:0] a8);
         logic signed [31:0] s;
         s = '0;
-        for (int k = 0; k < 32; k++)
-            s += 32'(signed'(w_row[k*8 +: 8])) * 32'(signed'(a_vec[k*8 +: 8]));
+        for (int k = 0; k < 8; k++)
+            s += 32'(signed'(w8[k*8 +: 8])) * 32'(signed'(a8[k*8 +: 8]));
         return s;
     endfunction
 
@@ -169,8 +178,11 @@ module domofon_cnn_pw_core #(
                 for (int p = 0; p < MaxPix; p++)
                     acc[l][p] <= '0;
         end else if (b_valid) begin
+            // consecutive kk target the same (l, b_pix) one cycle apart, so
+            // the RMW accumulation is race-free
             for (int l = 0; l < 16; l++)
-                acc[l][b_pix] <= acc[l][b_pix] + dot32(wbuf[b_tsel][l], b_act);
+                acc[l][b_pix] <= acc[l][b_pix]
+                    + dot8(wbuf[b_tsel][l][b_kk*64 +: 64], b_act[b_kk*64 +: 64]);
         end
     end
 
@@ -263,6 +275,7 @@ module domofon_cnn_pw_core #(
             oct   <= '0;
             ict   <= '0;
             pix   <= '0;
+            kk    <= '0;
             dpix  <= '0;
             dlane <= '0;
             wb_comp_sel <= 1'b0;
@@ -277,23 +290,29 @@ module domofon_cnn_pw_core #(
                         oct  <= '0;
                         ict  <= '0;
                         pix  <= '0;
+                        kk   <= '0;
                         wb_comp_sel <= 1'b0;
                         state <= S_RUN;
                     end
                 end
                 S_RUN: begin
                     if (a_step) begin
-                        if (pix == cfg_n_pix - 6'd1) begin
-                            pix <= '0;
-                            wb_comp_sel <= ~wb_comp_sel;
-                            if (ict == cfg_in_tiles - 12'd1) begin
-                                ict   <= '0;
-                                state <= S_FLUSH;
-                            end else begin
-                                ict <= ict + 12'd1;
-                            end
+                        if (kk != 2'd3) begin
+                            kk <= kk + 2'd1;   // more 8-slices of this ic tile
                         end else begin
-                            pix <= pix + 6'd1;
+                            kk <= '0;
+                            if (pix == cfg_n_pix - 6'd1) begin
+                                pix <= '0;
+                                wb_comp_sel <= ~wb_comp_sel;
+                                if (ict == cfg_in_tiles - 12'd1) begin
+                                    ict   <= '0;
+                                    state <= S_FLUSH;
+                                end else begin
+                                    ict <= ict + 12'd1;
+                                end
+                            end else begin
+                                pix <= pix + 6'd1;
+                            end
                         end
                     end
                 end
