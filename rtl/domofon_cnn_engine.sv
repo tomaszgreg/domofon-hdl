@@ -335,7 +335,6 @@ module domofon_cnn_engine (
     // incremental PW read addressing (avoids per-block/pixel address mults
     // on the timing-critical rd_addr path)
     logic [31:0] in_cpad8;       // block stride in bytes = in_cpad << 3
-    logic [31:0] wtiles;         // oc_tiles * in_tiles (for wbytes)
     logic [31:0] blk_src_base;   // byte addr of current pixel block's row 0
     logic [31:0] pix_src_base;   // byte addr of current pixel's tile 0
     logic [31:0] act_row;        // SRAM word base for current pixel = pix*in_tiles
@@ -447,7 +446,6 @@ module domofon_cnn_engine (
                     cur_src_base <= buf_base(d_src);
                     cur_dst_base <= buf_base(d_dst);
                     in_cpad8 <= dv_icp << 3;              // block byte stride
-                    wtiles   <= ((d_out_c + 15) / 16) * (dv_icp / 32);
                     blk_src_base <= buf_base(d_src);      // first block at row 0
                     cnt <= '0;
                     par_odd <= 1'b0;
@@ -541,7 +539,9 @@ module domofon_cnn_engine (
                     pw_n_pix <= 6'(np);
                     pw_start <= 1'b1;
                     woff <= '0;
-                    wbytes <= wtiles << 9;   // oc_tiles*in_tiles*512, precomputed
+                    // oc_tiles*in_tiles*512 from the REGISTERED tile counts
+                    // (not the dv_icp mult output) so it isn't a mult->mult chain
+                    wbytes <= (oc_tiles * in_tiles) << 9;
                     rd_addr <= cfg_blob_base + d_waddr;
                     rd_req <= 1'b1;
                     state <= P_W_RD;

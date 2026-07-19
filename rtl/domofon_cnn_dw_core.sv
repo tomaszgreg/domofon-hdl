@@ -119,17 +119,28 @@ module domofon_cnn_dw_core #(
         t1_tap   <= tap;
     end
 
+    // t2: register the 32 products (DSP-packable) so the act-read -> mult ->
+    // accumulate path is split (closes 310MHz). Consecutive taps accumulate
+    // into the same acc[c] one cycle apart, so the deeper RMW is race-free.
+    logic         t2_valid;
+    logic signed [31:0] t2_prod [32];
+    always_ff @(posedge clk) begin
+        t2_valid <= t1_valid;
+        for (int c = 0; c < 32; c++) begin
+            automatic logic signed [7:0] a8 =
+                t1_oob ? 8'sd0 : signed'(t1_word[c*8 +: 8]);
+            t2_prod[c] <= 32'(a8) * 32'(taps[c][t1_tap]);
+        end
+    end
+
     logic signed [31:0] acc [32];
     always_ff @(posedge clk) begin
         if (state == S_COMPUTE && tap == 4'd0 && !t1_valid) begin
-            // fresh pixel: clear before first tap retires
+            // fresh pixel: clear before the first product retires
             for (int c = 0; c < 32; c++) acc[c] <= '0;
-        end else if (t1_valid) begin
-            for (int c = 0; c < 32; c++) begin
-                automatic logic signed [7:0] a8 =
-                    t1_oob ? 8'sd0 : signed'(t1_word[c*8 +: 8]);
-                acc[c] <= acc[c] + 32'(a8) * 32'(taps[c][t1_tap]);
-            end
+        end else if (t2_valid) begin
+            for (int c = 0; c < 32; c++)
+                acc[c] <= acc[c] + t2_prod[c];
         end
     end
 
@@ -278,7 +289,7 @@ module domofon_cnn_dw_core #(
                 S_COMPUTE: begin
                     // sweep taps 0..9 (tap 9 lets the last accumulation
                     // retire into acc), then drain the 32 lanes serially
-                    if (tap == 4'd9) begin
+                    if (tap == 4'd10) begin   // +1 for the extra MAC pipeline stage
                         tap <= '0;
                         dl  <= '0;
                         state <= S_DRAIN;
