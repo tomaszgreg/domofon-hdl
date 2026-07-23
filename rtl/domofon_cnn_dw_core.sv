@@ -122,15 +122,23 @@ module domofon_cnn_dw_core #(
     // t2: register the 32 products (DSP-packable) so the act-read -> mult ->
     // accumulate path is split (closes 310MHz). Consecutive taps accumulate
     // into the same acc[c] one cycle apart, so the deeper RMW is race-free.
-    logic         t2_valid;
+    //
+    // The oob zeroing used to sit as a mux on t1_word feeding this multiply
+    // (rowbuf M20K output register -> mux -> DSP -> product register, all
+    // one cycle): that mux blocked Quartus from packing t1_word straight
+    // into the DSP's own input register, leaving the whole mux+multiply
+    // combinational in a single 3.226ns hop -- the worst path at 310MHz
+    // (measured -3.301ns slack). Padding taps always land on real (if
+    // stale/undefined) rowbuf contents now; the product is bounded (int8 x
+    // int8) regardless, and t2_oob gates the accumulate instead so an oob
+    // tap contributes exactly zero, same as before.
+    logic         t2_valid, t2_oob;
     logic signed [31:0] t2_prod [32];
     always_ff @(posedge clk) begin
         t2_valid <= t1_valid;
-        for (int c = 0; c < 32; c++) begin
-            automatic logic signed [7:0] a8 =
-                t1_oob ? 8'sd0 : signed'(t1_word[c*8 +: 8]);
-            t2_prod[c] <= 32'(a8) * 32'(taps[c][t1_tap]);
-        end
+        t2_oob   <= t1_oob;
+        for (int c = 0; c < 32; c++)
+            t2_prod[c] <= 32'(signed'(t1_word[c*8 +: 8])) * 32'(taps[c][t1_tap]);
     end
 
     logic signed [31:0] acc [32];
@@ -138,7 +146,7 @@ module domofon_cnn_dw_core #(
         if (state == S_COMPUTE && tap == 4'd0 && !t1_valid) begin
             // fresh pixel: clear before the first product retires
             for (int c = 0; c < 32; c++) acc[c] <= '0;
-        end else if (t2_valid) begin
+        end else if (t2_valid && !t2_oob) begin
             for (int c = 0; c < 32; c++)
                 acc[c] <= acc[c] + t2_prod[c];
         end
@@ -152,40 +160,54 @@ module domofon_cnn_dw_core #(
     // ------------------------------------------------------------------
     logic [5:0]  dl;                 // drain lane 0..31, set by FSM
     wire         rq_issue = (state == S_DRAIN); // one issue per lane, dl-aligned
-    logic [96:0] rq_par;
-    logic signed [31:0] rq_mac;
+
+    // Stage 0: register the wide 32-way acc[]/par_mem[] select before it
+    // reaches the requant unit's own bias-add register. Reading acc[dl]
+    // (a 32-way mux over 32-bit words) and feeding it straight into
+    // u_rq's combinational bias-add in the same cycle was a second
+    // 310MHz violator alongside the DSP-mux path fixed above (measured
+    // -1.8ns): same fix shape, one more pipeline register. Confirmed on
+    // the real GHRD build: fix #1 alone leaves worst slack -1.981ns/TNS
+    // -12128; with this stage added, -1.929ns/TNS -11824 -- a small net
+    // win, and bit-exact against golden (tb_domofon_cnn_engine).
+    logic        rq_issue_d;
+    logic [4:0]  lane_d [5];
+    logic [96:0] rq_par_d;
+    logic signed [31:0] rq_mac_d;
     logic        rq_ov;
     logic signed [7:0]  rq_oq;
-    always_comb begin
-        rq_par = par_mem[dl[4:0]];
-        rq_mac = acc[dl[4:0]];
+    always_ff @(posedge clk) begin
+        rq_issue_d <= rq_issue;
+        lane_d[0]  <= dl[4:0];
+        rq_par_d   <= par_mem[dl[4:0]];
+        rq_mac_d   <= acc[dl[4:0]];
     end
     domofon_cnn_requant u_rq (
-        .clk(clk), .in_valid(rq_issue), .mac_sum(rq_mac),
-        .bias(rq_par[96:65]), .m_pos(rq_par[64:49]), .m_neg(rq_par[48:32]),
-        .sh_pos(rq_par[31:26]), .sh_neg(rq_par[25:20]),
+        .clk(clk), .in_valid(rq_issue_d), .mac_sum(rq_mac_d),
+        .bias(rq_par_d[96:65]), .m_pos(rq_par_d[64:49]), .m_neg(rq_par_d[48:32]),
+        .sh_pos(rq_par_d[31:26]), .sh_neg(rq_par_d[25:20]),
         .out_valid(rq_ov), .out_q(rq_oq)
     );
 
-    // lane index + coords follow the issue through the 3-stage requant pipe
-    logic [4:0] lane_d [4];
-    logic [7:0] dx_d [4], dy_d [4];
+    // lane index + coords follow the issue through the new stage-0 register
+    // plus the 3-stage requant pipe (4 slots total)
+    logic [7:0] dx_d [5], dy_d [5];
     always_ff @(posedge clk) begin
-        lane_d[0] <= dl[4:0]; lane_d[1] <= lane_d[0]; lane_d[2] <= lane_d[1]; lane_d[3] <= lane_d[2];
-        dx_d[0] <= cx; dx_d[1] <= dx_d[0]; dx_d[2] <= dx_d[1]; dx_d[3] <= dx_d[2];
-        dy_d[0] <= cy; dy_d[1] <= dy_d[0]; dy_d[2] <= dy_d[1]; dy_d[3] <= dy_d[2];
+        lane_d[1] <= lane_d[0]; lane_d[2] <= lane_d[1]; lane_d[3] <= lane_d[2]; lane_d[4] <= lane_d[3];
+        dx_d[0] <= cx; dx_d[1] <= dx_d[0]; dx_d[2] <= dx_d[1]; dx_d[3] <= dx_d[2]; dx_d[4] <= dx_d[3];
+        dy_d[0] <= cy; dy_d[1] <= dy_d[0]; dy_d[2] <= dy_d[1]; dy_d[3] <= dy_d[2]; dy_d[4] <= dy_d[3];
     end
 
     logic [255:0] out_asm;
     always_ff @(posedge clk) begin
-        if (rq_ov) out_asm[lane_d[3]*8 +: 8] <= rq_oq;
+        if (rq_ov) out_asm[lane_d[4]*8 +: 8] <= rq_oq;
     end
 
     // requant pipe occupancy: S_DONE must not finish while beats in flight
     logic [2:0] rq_inflight;
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) rq_inflight <= '0;
-        else unique case ({rq_issue, rq_ov})
+        else unique case ({rq_issue_d, rq_ov})
             2'b10: rq_inflight <= rq_inflight + 3'd1;
             2'b01: rq_inflight <= rq_inflight - 3'd1;
             default: ;
@@ -197,11 +219,11 @@ module domofon_cnn_dw_core #(
         if (!rst_n) out_valid <= 1'b0;
         else begin
             out_valid <= 1'b0;
-            if (rq_ov && lane_d[3] == 5'd31) begin
+            if (rq_ov && lane_d[4] == 5'd31) begin
                 out_valid <= 1'b1;
                 out_data  <= {rq_oq, out_asm[247:0]}; // include lane 31 now
-                out_x     <= dx_d[3];
-                out_y     <= dy_d[3];
+                out_x     <= dx_d[4];
+                out_y     <= dy_d[4];
             end
         end
     end
