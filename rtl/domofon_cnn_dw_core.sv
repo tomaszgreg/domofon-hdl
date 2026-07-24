@@ -90,11 +90,19 @@ module domofon_cnn_dw_core #(
     logic [7:0] cy;
     logic [7:0] cx;
 
-    // which input rows are needed for output row cy -- UNCHANGED from v1
-    wire [8:0] need_top = {1'b0, cy} << (cfg_stride2 ? 1 : 0);
+    // which input rows are needed for output row cy. Registered rather than
+    // a combinational cy-derived wire: that direct fanout (cy -> need_top ->
+    // rows_ok -> do_fill) was landing on rowbuf_mem's write-enable register
+    // in one cycle (0.077ns slack at 310MHz -- thin enough to be a real
+    // integration risk). need_top_r is updated explicitly at every point cy
+    // itself changes (see reset/S_IDLE/S_DRAIN below), using the SAME new
+    // value in the SAME cycle -- NOT a generic 1-cycle-lagged copy of cy,
+    // which would read stale for exactly the first cycle after cy changes
+    // (tried that first; broke bit-exactness at every row boundary).
+    logic [8:0] need_top_r;
     logic [8:0] in_rows_loaded;
     wire rows_ok = (in_rows_loaded >= 9'(cfg_in_h)) ||
-                   (in_rows_loaded >= need_top + 9'd2);
+                   (in_rows_loaded >= need_top_r + 9'd2);
 
     assign w_ready = (state == S_WEIGHTS);
     assign a_ready = (state == S_PRIME) || (state == S_ROW_LOAD && !rows_ok);
@@ -124,7 +132,7 @@ module domofon_cnn_dw_core #(
     always_ff @(posedge clk) begin
         if (state == S_ADDR_SETUP) begin
             for (int r = 0; r < 3; r++) begin
-                automatic logic [8:0] iy = need_top + 9'(r) - 9'd1;
+                automatic logic [8:0] iy = need_top_r + 9'(r) - 9'd1;
                 rb_idx_row[r] <= 2'(iy % 3);
                 row_oob[r]    <= (iy == 9'h1FF) || (iy >= 9'(cfg_in_h));
             end
@@ -329,6 +337,7 @@ module domofon_cnn_dw_core #(
             fill_y <= '0;
             in_rows_loaded <= '0;
             cy <= '0;
+            need_top_r <= '0;
             cx <= '0;
             r_cnt <= '0; c_cnt <= '0;
             g_cnt <= '0; gr_cnt <= '0;
@@ -345,6 +354,7 @@ module domofon_cnn_dw_core #(
                         fill_y <= '0;
                         in_rows_loaded <= '0;
                         cy <= '0;
+                        need_top_r <= '0;
                         cx <= '0;
                         out_w <= cfg_stride2 ? 8'(cfg_in_w >> 1) : cfg_in_w;
                         out_h <= cfg_stride2 ? 8'(cfg_in_h >> 1) : cfg_in_h;
@@ -450,6 +460,7 @@ module domofon_cnn_dw_core #(
                                 state <= S_DONE;
                             end else begin
                                 cy <= cy + 8'd1;
+                                need_top_r <= ({1'b0, cy + 8'd1}) << (cfg_stride2 ? 1 : 0);
                                 state <= S_ROW_LOAD;
                             end
                         end else begin
