@@ -1,0 +1,477 @@
+// domofon_cnn_dw_core -- depthwise 3x3 conv engine: one 32-channel tile
+// pass over one layer (pad=1, stride 1 or 2), NHWC activations. v2.
+//
+// Row-buffer fill (S_PRIME/S_ROW_LOAD), weight loading (S_WEIGHTS), and
+// the row-buffer storage itself are UNCHANGED from v1 (see
+// hdl/docs/cnn_v1_timing_retro.md) -- none of that was ever a timing
+// violator, only the compute datapath was. The caller contract is
+// identical to v1's.
+//
+// Compute is rebuilt around domofon_cnn_dw_mac_lane (verified standalone,
+// including the 8-lane cross-instance test that actually matters -- see
+// that module's header): 8 physical lanes, each handling one channel at a
+// time, time-multiplexed 4x across 32 channels (channel group g = 0..3),
+// each lane processing one kernel ROW (3 taps) per cycle rather than v1's
+// one-tap-per-cycle. Per pixel: 9 row-buffer reads (3 kernel rows x 3
+// columns, sequential single-port reads, cached), then 4 groups x 3 rows
+// = 12 issue cycles to the lanes (g-outer, r-inner -- each lane's single
+// physical accumulator must see all 3 rows for one channel group before
+// the group changes, or it would be overwritten mid-accumulation), then a
+// 32-lane serial requant drain (same shape as v1).
+//
+// Per the v2 plan's general rule, every array index or RAM address here
+// gets its own register stage before use: the row-buffer address
+// (rb_idx/ix select, itself indexed by the small r/c counters) is
+// registered before addressing the RAM, and the channel-group byte slice
+// is registered before feeding the lanes, rather than any of that combining
+// combinationally with the read/multiply in the same cycle the way v1's
+// original (fixed) violators did.
+
+`default_nettype none
+
+module domofon_cnn_dw_core #(
+    parameter int MaxW = 112
+) (
+    input  wire         clk,
+    input  wire         rst_n,
+
+    input  wire [7:0]   cfg_in_w,
+    input  wire [7:0]   cfg_in_h,
+    input  wire         cfg_stride2,
+
+    input  wire         start,
+    output logic        busy,
+    output logic        done,
+
+    // weights: 16 beats of 32B
+    input  wire         w_valid,
+    output logic        w_ready,
+    input  wire [255:0] w_data,
+
+    // requant params for the tile's 32 channels
+    input  wire         par_we,
+    input  wire [4:0]   par_waddr,
+    input  wire [96:0]  par_wdata,
+
+    // input pixel stream (row-major)
+    input  wire         a_valid,
+    output logic        a_ready,
+    input  wire [255:0] a_data,
+
+    // output pixel stream
+    output logic         out_valid,
+    output logic [255:0] out_data,
+    output logic [7:0]   out_x,
+    output logic [7:0]   out_y
+);
+
+    // taps: [channel][tap] int8 -- UNCHANGED from v1
+    logic signed [7:0] taps [32][9];
+    logic [3:0] w_row;
+
+    logic [96:0] par_mem [32];
+    always_ff @(posedge clk) begin
+        if (par_we) par_mem[par_waddr] <= par_wdata;
+    end
+
+    // 3 row buffers packed into ONE M20K -- UNCHANGED from v1
+    logic [255:0] rowbuf_mem [512];
+    logic [7:0]   fill_x;
+    logic [8:0]   fill_y;
+
+    typedef enum logic [3:0] {
+        S_IDLE, S_WEIGHTS, S_PRIME, S_ROW_LOAD,
+        S_ADDR_SETUP, S_COL_READ, S_COL_WAIT,
+        S_COMPUTE, S_COMPUTE_WAIT, S_DRAIN, S_DONE
+    } state_e;
+    state_e state;
+
+    logic [7:0] out_w, out_h;
+    logic [7:0] cy;
+    logic [7:0] cx;
+
+    // which input rows are needed for output row cy -- UNCHANGED from v1
+    wire [8:0] need_top = {1'b0, cy} << (cfg_stride2 ? 1 : 0);
+    logic [8:0] in_rows_loaded;
+    wire rows_ok = (in_rows_loaded >= 9'(cfg_in_h)) ||
+                   (in_rows_loaded >= need_top + 9'd2);
+
+    assign w_ready = (state == S_WEIGHTS);
+    assign a_ready = (state == S_PRIME) || (state == S_ROW_LOAD && !rows_ok);
+
+    wire do_fill = ((state == S_PRIME) || (state == S_ROW_LOAD && !rows_ok)) && a_valid;
+    wire [1:0] fill_slot = 2'(fill_y % 3);
+
+    // row-buffer fill write -- UNCHANGED from v1 (never a timing violator)
+    always_ff @(posedge clk) begin
+        if (do_fill) rowbuf_mem[{fill_slot, fill_x[6:0]}] <= a_data;
+    end
+
+    // ------------------------------------------------------------------
+    // per-pixel address setup: precompute the 3 row-buffer slot indices
+    // and 3 column positions once per pixel (cheap: only 3 of each), plus
+    // their individual oob flags. Registered here, then just SELECTED (not
+    // recomputed) by the small r/c counters during the read sequence.
+    // ------------------------------------------------------------------
+    logic [1:0] rb_idx_row [3];   // row-buffer slot for kernel row r
+    logic       row_oob    [3];   // whole kernel row r is out of bounds (top/bottom)
+    logic [6:0] col_x      [3];   // column for kernel col c
+    logic       col_oob    [3];   // kernel col c is out of bounds (left/right)
+
+    // address-setup is its own state so these are stable registers by the
+    // time S_COL_READ uses them -- one register stage between "compute
+    // the address" and "use the address", per the general rule
+    always_ff @(posedge clk) begin
+        if (state == S_ADDR_SETUP) begin
+            for (int r = 0; r < 3; r++) begin
+                automatic logic [8:0] iy = need_top + 9'(r) - 9'd1;
+                rb_idx_row[r] <= 2'(iy % 3);
+                row_oob[r]    <= (iy == 9'h1FF) || (iy >= 9'(cfg_in_h));
+            end
+            for (int c = 0; c < 3; c++) begin
+                automatic logic [8:0] ix = ({1'b0, cx} << (cfg_stride2 ? 1 : 0)) + 9'(c) - 9'd1;
+                col_x[c]   <= ix[6:0];
+                col_oob[c] <= (ix == 9'h1FF) || (ix >= 9'(cfg_in_w));
+            end
+        end
+    end
+
+    // ------------------------------------------------------------------
+    // sequential 9-word read: r_cnt/c_cnt sweep the 3x3 address grid,
+    // selecting the precomputed (registered) rb_idx_row[r_cnt]/col_x[c_cnt]
+    // -- the select itself is registered (rd_addr_r) before addressing the
+    // RAM, rather than combining combinationally with the read the way
+    // v1's rb_idx/ix computation fed rowbuf_mem directly in one cycle.
+    // ------------------------------------------------------------------
+    logic [1:0] r_cnt, c_cnt;
+    logic [1:0] rd_slot_r;
+    logic [6:0] rd_col_r;
+    logic       rd_oob_r;
+    logic       rd_valid_r;
+    always_ff @(posedge clk) begin
+        rd_valid_r <= (state == S_COL_READ);
+        rd_slot_r  <= rb_idx_row[r_cnt];
+        rd_col_r   <= col_x[c_cnt];
+        rd_oob_r   <= row_oob[r_cnt] || col_oob[c_cnt];
+    end
+
+    logic [255:0] row_word [3][3];  // cached 9 words for this pixel
+    logic         row_word_oob [3][3];
+    logic [1:0]   rd_r_d, rd_c_d;
+    always_ff @(posedge clk) begin
+        rd_r_d <= r_cnt;
+        rd_c_d <= c_cnt;
+        if (rd_valid_r) begin
+            row_word[rd_r_d][rd_c_d]     <= rowbuf_mem[{rd_slot_r, rd_col_r}];
+            row_word_oob[rd_r_d][rd_c_d] <= rd_oob_r;
+        end
+    end
+
+    // ------------------------------------------------------------------
+    // 8 MAC lanes, channel group g = 0..3 (32 channels / 8 lanes), kernel
+    // row r = 0..2. g-outer/r-inner: each lane's single physical
+    // accumulator must see all 3 rows for one group before g changes.
+    // ------------------------------------------------------------------
+    logic [1:0] g_cnt, gr_cnt;   // gr_cnt is the kernel row within group g_cnt
+    logic       lane_valid;
+    logic       lane_first;
+    logic [2:0] lane_oob [8];
+    logic signed [7:0] lane_a0 [8], lane_a1 [8], lane_a2 [8];
+    logic signed [7:0] lane_w0 [8], lane_w1 [8], lane_w2 [8];
+    logic signed [31:0] lane_acc [8];
+    logic [7:0] lane_acc_valid;
+
+    // group-sliced activation bytes, registered once per (g_cnt,gr_cnt)
+    // issue rather than combined combinationally with the lane's multiply
+    always_ff @(posedge clk) begin
+        lane_valid <= (state == S_COMPUTE);
+        lane_first <= (state == S_COMPUTE) && (gr_cnt == 2'd0);
+        for (int l = 0; l < 8; l++) begin
+            automatic int unsigned ch = {g_cnt, l[2:0]}; // 0..31
+            lane_a0[l] <= signed'(row_word[gr_cnt][0][ch*8 +: 8]);
+            lane_a1[l] <= signed'(row_word[gr_cnt][1][ch*8 +: 8]);
+            lane_a2[l] <= signed'(row_word[gr_cnt][2][ch*8 +: 8]);
+            lane_w0[l] <= taps[ch][gr_cnt*3 + 0];
+            lane_w1[l] <= taps[ch][gr_cnt*3 + 1];
+            lane_w2[l] <= taps[ch][gr_cnt*3 + 2];
+            lane_oob[l] <= {row_word_oob[gr_cnt][2], row_word_oob[gr_cnt][1], row_word_oob[gr_cnt][0]};
+        end
+    end
+
+    genvar gl;
+    generate
+        for (gl = 0; gl < 8; gl++) begin : g_lane
+            domofon_cnn_dw_mac_lane u_lane (
+                .clk(clk),
+                .valid(lane_valid), .pixel_first(lane_first), .oob(lane_oob[gl]),
+                .a0(lane_a0[gl]), .a1(lane_a1[gl]), .a2(lane_a2[gl]),
+                .w0(lane_w0[gl]), .w1(lane_w1[gl]), .w2(lane_w2[gl]),
+                .acc(lane_acc[gl]), .acc_valid(lane_acc_valid[gl])
+            );
+        end
+    endgenerate
+
+    // each lane's acc_valid pulses 4 cycles after its own valid issue
+    // (matching domofon_cnn_dw_mac_lane's pipeline depth); track which
+    // group g just completed so the drain step knows where to read from
+    logic [1:0] g_done_d [4];
+    logic       lane_done_valid;
+    always_ff @(posedge clk) begin
+        g_done_d[0] <= g_cnt;
+        for (int i = 1; i < 4; i++) g_done_d[i] <= g_done_d[i-1];
+        lane_done_valid <= lane_valid && (gr_cnt == 2'd2); // last row of the group
+    end
+
+    // acc[] snapshot per group: since each physical lane's acc is reused
+    // (time-multiplexed) across groups, capture the finished group's 8
+    // values into a 32-wide array before the lanes move on to the next
+    // group and overwrite them. Capture directly on each lane's own
+    // acc_valid (4 cycles after lane_done_valid, matching the lane's own
+    // pipeline depth).
+    logic signed [31:0] acc32 [32];
+    always_ff @(posedge clk) begin
+        for (int l = 0; l < 8; l++)
+            if (lane_acc_valid[l])
+                acc32[{g_done_d[3], l[2:0]}] <= lane_acc[l];
+    end
+
+    // ------------------------------------------------------------------
+    // shared requant: one unit, drained one lane per cycle -- same shape
+    // as v1, with v1's already-fixed acc-select pipeline stage (this
+    // session's fix, see cnn_v1_timing_retro.md) carried forward as the
+    // baseline instead of re-introducing the single-cycle select-then-add
+    // bug.
+    // ------------------------------------------------------------------
+    logic [5:0]  dl;
+    wire         rq_issue = (state == S_DRAIN);
+
+    logic        rq_issue_d;
+    // lane_d/dx_d/dy_d must track the total dl->rq_ov latency: 1 cycle
+    // (rq_issue_d) + domofon_cnn_requant's 7-stage pipeline = 8 total: [0]
+    // is the issue-aligned tag, [1..7] are 7 more shifts to land alongside
+    // rq_ov/rq_oq (was sized for v1's 4-stage requant -- depth 5 -- and
+    // never updated when v2's requant grew to 7 stages; caught via
+    // DRAIN_ISSUE/RQ_OV tracing showing lane_d[4] running 3 dl's ahead of
+    // the result it was tagging).
+    logic [4:0]  lane_d [8];
+    logic [96:0] rq_par_d;
+    logic signed [31:0] rq_mac_d;
+    logic        rq_ov;
+    logic signed [7:0]  rq_oq;
+    logic [7:0] dx_d [8], dy_d [8];
+    always_ff @(posedge clk) begin
+        rq_issue_d <= rq_issue;
+        lane_d[0]  <= dl[4:0];
+        rq_par_d   <= par_mem[dl[4:0]];
+        rq_mac_d   <= acc32[dl[4:0]];
+        dx_d[0]    <= cx;
+        dy_d[0]    <= cy;
+        for (int i = 1; i < 8; i++) begin
+            lane_d[i] <= lane_d[i-1];
+            dx_d[i]   <= dx_d[i-1];
+            dy_d[i]   <= dy_d[i-1];
+        end
+    end
+    domofon_cnn_requant u_rq (
+        .clk(clk), .in_valid(rq_issue_d), .mac_sum(rq_mac_d),
+        .bias(rq_par_d[96:65]), .m_pos(rq_par_d[64:49]), .m_neg(rq_par_d[48:32]),
+        .sh_pos(rq_par_d[31:26]), .sh_neg(rq_par_d[25:20]),
+        .out_valid(rq_ov), .out_q(rq_oq)
+    );
+
+    logic [255:0] out_asm;
+    always_ff @(posedge clk) begin
+        if (rq_ov) out_asm[lane_d[7]*8 +: 8] <= rq_oq;
+    end
+
+    // needs to count up to the full dl->rq_ov latency (8, see lane_d above)
+    // in-flight requests -- 3 bits (max 7) would silently wrap at exactly
+    // that steady-state count.
+    logic [3:0] rq_inflight;
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) rq_inflight <= '0;
+        else unique case ({rq_issue_d, rq_ov})
+            2'b10: rq_inflight <= rq_inflight + 4'd1;
+            2'b01: rq_inflight <= rq_inflight - 4'd1;
+            default: ;
+        endcase
+    end
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) out_valid <= 1'b0;
+        else begin
+            out_valid <= 1'b0;
+            if (rq_ov && lane_d[7] == 5'd31) begin
+                out_valid <= 1'b1;
+                out_data  <= {rq_oq, out_asm[247:0]};
+                out_x     <= dx_d[7];
+                out_y     <= dy_d[7];
+            end
+        end
+    end
+
+    // ------------------------------------------------------------------
+    // FSM
+    // ------------------------------------------------------------------
+    // fixed cycle counts for the read/compute waits (pipeline depths are
+    // constants of the design, not data-dependent, so plain counters are
+    // fine here -- not the kind of runtime-index-into-arithmetic pattern
+    // the general rule is about)
+    logic [3:0] wait_cnt;
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            state <= S_IDLE;
+            busy  <= 1'b0;
+            done  <= 1'b0;
+            w_row <= '0;
+            fill_x <= '0;
+            fill_y <= '0;
+            in_rows_loaded <= '0;
+            cy <= '0;
+            cx <= '0;
+            r_cnt <= '0; c_cnt <= '0;
+            g_cnt <= '0; gr_cnt <= '0;
+            dl <= '0;
+            wait_cnt <= '0;
+        end else begin
+            done <= 1'b0;
+            unique case (state)
+                S_IDLE: begin
+                    if (start) begin
+                        busy  <= 1'b1;
+                        w_row <= '0;
+                        fill_x <= '0;
+                        fill_y <= '0;
+                        in_rows_loaded <= '0;
+                        cy <= '0;
+                        cx <= '0;
+                        out_w <= cfg_stride2 ? 8'(cfg_in_w >> 1) : cfg_in_w;
+                        out_h <= cfg_stride2 ? 8'(cfg_in_h >> 1) : cfg_in_h;
+                        state <= S_WEIGHTS;
+                    end
+                end
+                S_WEIGHTS: begin
+                    if (w_valid) begin
+                        for (int half = 0; half < 2; half++)
+                            for (int t = 0; t < 9; t++)
+                                taps[{w_row, half[0]}][t]
+                                    <= signed'(w_data[half*128 + t*8 +: 8]);
+                        if (w_row == 4'd15) begin
+                            w_row <= '0;
+                            state <= S_PRIME;
+                        end else begin
+                            w_row <= w_row + 4'd1;
+                        end
+                    end
+                end
+                S_PRIME: begin
+                    if (a_valid) begin
+                        if (fill_x == cfg_in_w - 8'd1) begin
+                            fill_x <= '0;
+                            fill_y <= fill_y + 9'd1;
+                            in_rows_loaded <= in_rows_loaded + 9'd1;
+                            if (in_rows_loaded == 9'd1) state <= S_ADDR_SETUP;
+                        end else begin
+                            fill_x <= fill_x + 8'd1;
+                        end
+                    end
+                end
+                S_ROW_LOAD: begin
+                    if (rows_ok) begin
+                        state <= S_ADDR_SETUP;
+                    end else if (a_valid) begin
+                        if (fill_x == cfg_in_w - 8'd1) begin
+                            fill_x <= '0;
+                            fill_y <= fill_y + 9'd1;
+                            in_rows_loaded <= in_rows_loaded + 9'd1;
+                        end else begin
+                            fill_x <= fill_x + 8'd1;
+                        end
+                    end
+                end
+                S_ADDR_SETUP: begin
+                    // one cycle to let rb_idx_row/col_x/oob registers land
+                    r_cnt <= '0; c_cnt <= '0;
+                    state <= S_COL_READ;
+                end
+                S_COL_READ: begin
+                    if (c_cnt == 2'd2) begin
+                        c_cnt <= '0;
+                        if (r_cnt == 2'd2) begin
+                            wait_cnt <= '0;
+                            state <= S_COL_WAIT;
+                        end else begin
+                            r_cnt <= r_cnt + 2'd1;
+                        end
+                    end else begin
+                        c_cnt <= c_cnt + 2'd1;
+                    end
+                end
+                S_COL_WAIT: begin
+                    // drain the 2-stage read pipeline (rd_valid_r -> cache
+                    // write) before compute starts consuming row_word[][]
+                    if (wait_cnt == 4'd2) begin
+                        g_cnt <= '0; gr_cnt <= '0;
+                        state <= S_COMPUTE;
+                    end else begin
+                        wait_cnt <= wait_cnt + 4'd1;
+                    end
+                end
+                S_COMPUTE: begin
+                    if (gr_cnt == 2'd2) begin
+                        gr_cnt <= '0;
+                        if (g_cnt == 2'd3) begin
+                            wait_cnt <= '0;
+                            state <= S_COMPUTE_WAIT;
+                        end else begin
+                            g_cnt <= g_cnt + 2'd1;
+                        end
+                    end else begin
+                        gr_cnt <= gr_cnt + 2'd1;
+                    end
+                end
+                S_COMPUTE_WAIT: begin
+                    // drain the lane pipeline (4 stages) + acc32 capture
+                    // (1 more) before drain reads acc32
+                    if (wait_cnt == 4'd5) begin
+                        dl <= '0;
+                        state <= S_DRAIN;
+                    end else begin
+                        wait_cnt <= wait_cnt + 4'd1;
+                    end
+                end
+                S_DRAIN: begin
+                    if (dl == 6'd31) begin
+                        dl <= '0;
+                        if (cx == out_w - 8'd1) begin
+                            cx <= '0;
+                            if (cy == out_h - 8'd1) begin
+                                state <= S_DONE;
+                            end else begin
+                                cy <= cy + 8'd1;
+                                state <= S_ROW_LOAD;
+                            end
+                        end else begin
+                            cx <= cx + 8'd1;
+                            state <= S_ADDR_SETUP;
+                        end
+                    end else begin
+                        dl <= dl + 6'd1;
+                    end
+                end
+                S_DONE: begin
+                    if (rq_inflight == 4'd0 && !rq_issue) begin
+                        busy  <= 1'b0;
+                        done  <= 1'b1;
+                        state <= S_IDLE;
+                    end
+                end
+                default: state <= S_IDLE;
+            endcase
+        end
+    end
+
+endmodule
+
+`default_nettype wire
