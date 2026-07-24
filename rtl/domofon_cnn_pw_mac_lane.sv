@@ -108,11 +108,17 @@ module domofon_cnn_pw_mac_lane #(
         sel_acc4 <= acc[pix3];
     end
 
-    // s4: add (two already-registered operands) + write back
-    always_ff @(posedge clk or negedge rst_n) begin
-        if (!rst_n) begin
-            for (int p = 0; p < MaxPix; p++) acc[p] <= '0;
-        end else if (clear) begin
+    // s4: add (two already-registered operands) + write back. Synchronous
+    // reset only (via `clear`, already asserted by the caller before any
+    // computation is in flight, same as an async reset would need) -- an
+    // async reset on this specific register was suspected to be forcing
+    // Quartus to pull the accumulate out of the DSP block's own hardened
+    // path into fabric logic (Agilex 5 DSP hard registers have no async
+    // reset on the internal accumulate/cascade path), which would explain
+    // the cross-instance DSP-sharing pathology recurring at full-engine
+    // scale even though each core tested clean in isolation.
+    always_ff @(posedge clk) begin
+        if (clear) begin
             for (int p = 0; p < MaxPix; p++) acc[p] <= '0;
         end else if (v4) begin
             acc[pix4] <= sel_acc4 + sum4;

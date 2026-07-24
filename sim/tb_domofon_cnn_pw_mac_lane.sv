@@ -76,6 +76,11 @@ module tb_domofon_cnn_pw_mac_lane;
         repeat (3) @(posedge clk);
         rst_n = 1;
         repeat (3) @(posedge clk);
+        // acc[] has no reset of its own (sync `clear` only, matching real
+        // usage where the caller always clears via S_IDLE before any
+        // computation) -- clear explicitly before the first directed test.
+        do_clear();
+        repeat (3) @(posedge clk);
 
         // directed: one issue per slot, distinct values, then check all
         for (int p = 0; p < MaxPix; p++) begin
