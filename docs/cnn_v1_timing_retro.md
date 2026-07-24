@@ -70,22 +70,49 @@ Quartus fit+STA on the full `golden_top` build (not just a standalone
 block — see "workflow notes" below, the standalone block-level project
 can show spurious timing artifacts that don't reproduce on the real chip).
 
-## The unresolved violator (why v2 needs a different architecture, not more patches)
+## The unresolved violators (why v2 needs a different architecture, not more patches)
 
-After fixes #1+#2, the worst remaining setup violator (~-1.9 to -2.0ns) is
-Quartus's fitter packing spare DSP accumulate/adder hardware from one
-channel's physical DSP block into a *different, logically-independent*
-channel's block — e.g. `mult_2`'s product feeding `mult_4~mac_1`'s own
-internal adder input (the fit report literally describes `mult_4~mac_1` as
-implementing "Sum of two 18x18"). This is a **placement-time decision on
-the post-synthesis netlist** — confirmed by testing genvar-generate
-restructuring (fully separate per-channel scoped instances instead of a
-shared array + for-loop) on both the multiply and the accumulate step:
-**both gave byte-for-byte identical post-fit timing** to the
-un-restructured baseline. RTL-level structural changes cannot influence
-this; only a correct Quartus assignment (still unknown) or a fundamentally
-different architecture that gives the fitter less "spare capacity" to
-find in the first place would help.
+After fixes #1+#2, digging further into `golden_top.sta.rpt`'s violated
+paths (beyond just the single worst one) turned up **three** distinct
+remaining problems, not one — only the first was ever investigated in
+depth:
+
+1. **DW core, DSP resource sharing** (~-1.9 to -2.0ns): Quartus's fitter
+   packs spare DSP accumulate/adder hardware from one channel's physical
+   DSP block into a *different, logically-independent* channel's block —
+   e.g. `mult_2`'s product feeding `mult_4~mac_1`'s own internal adder
+   input (the fit report literally describes `mult_4~mac_1` as
+   implementing "Sum of two 18x18"). This is a **placement-time decision
+   on the post-synthesis netlist** — confirmed by testing genvar-generate
+   restructuring (fully separate per-channel scoped instances instead of a
+   shared array + for-loop) on both the multiply and the accumulate step:
+   **both gave byte-for-byte identical post-fit timing** to the
+   un-restructured baseline. RTL-level structural changes cannot influence
+   this; only a correct Quartus assignment (still unknown) or a
+   fundamentally different architecture that gives the fitter less "spare
+   capacity" to find in the first place would help.
+2. **PW core, runtime-indexed accumulate** (-1.88ns,
+   `u_pw|Mux_428~1_ERTM_Duplicate_5 -> u_pw|acc[4][3][14]`): the
+   `acc[l][s3_pix] <= acc[l][s3_pix] + s3_sum[l]` accumulate uses `s3_pix`
+   (a register) as a runtime array index every cycle in the hot loop; the
+   fitter's select/decode logic for that index feeds the add
+   combinationally in the same cycle. **The exact same class of bug** as
+   the DW `acc[dl]`-select issue fixed in #2 above — it was simply never
+   applied to PW, since PW wasn't the worst offender at the time.
+3. **PW core, activation address into RAM** (-1.86ns,
+   `u_pw|pix[2] -> act_mem_rtl_0...ram_block2a135~reg0`): the activation
+   read address `pix * cfg_in_tiles + ict` lands directly on `act_mem`'s
+   own physical M20K output register in the same cycle it's computed —
+   the same *shape* as DW's original (fixed) rowbuf-into-DSP issue, but
+   for a RAM read address instead of a DSP input.
+
+None of these three were fixed this session (only the DW mux-into-DSP
+issue and the requant-select issue were) — #2 and #3 were found afterward,
+during the planning work for this redo, by looking past just the single
+worst path in the STA report. This is itself a lesson: **always scan the
+first ~10-20 violated paths, not just the worst one** — v1's triage
+repeatedly focused on the top path and missed siblings of the same
+severity in the other core.
 
 ### Dead ends — don't retry any of these blindly
 
