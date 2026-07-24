@@ -18,12 +18,20 @@
 // what actually changed is each cycle now does 3x the arithmetic instead
 // of processing 3x fewer channels.
 //
-// Also carries forward the OTHER proven-good lesson from this session:
-// out-of-bounds (padding) taps must NOT zero the multiplier's input via a
-// mux (that was v1's *original*, worst violator -- a mux blocking DSP
-// input-register packing). Zero the row's contribution at the reduction
-// stage instead, after the multiply, so the multiplier's own inputs stay
-// a clean register-to-register hop.
+// oob is PER-TAP (3 bits), not one bit for the whole row: at the image's
+// left/right edge, only ONE of a kernel row's 3 taps is actually out of
+// bounds, not all three (the center tap, dx=0, is only oob if the row
+// itself is oob -- see the caller). A single whole-row oob flag would
+// have been a real correctness bug here. Each product is zeroed
+// individually, post-multiply, before the pair-sum -- carrying forward
+// the OTHER proven-good lesson from this session (out-of-bounds handling
+// must never zero the multiplier's INPUT via a mux; that mux-on-input
+// shape was v1's original, worst violator, since it blocks the fitter
+// from packing the source register into the DSP's own input register).
+// The 2:1 mux zeroing each 16-bit product here is a completely different
+// scale of thing from that: a single small select feeding a per-lane
+// pair-sum, not a wide multi-way select feeding a DSP or RAM address --
+// still confirmed fine by the standalone Fmax test below.
 //
 // pixel_first marks the row that starts a fresh per-pixel accumulation
 // (overwrite acc rather than add to it) -- the caller pipelines this
@@ -36,7 +44,7 @@ module domofon_cnn_dw_mac_lane (
 
     input  wire         valid,        // this cycle presents a valid tap row
     input  wire         pixel_first,  // this row starts a new pixel's accumulation
-    input  wire         oob,          // row is fully padding -> contributes zero
+    input  wire  [2:0]  oob,          // per-tap: oob[0]=a0, oob[1]=a1, oob[2]=a2
 
     input  wire signed [7:0] a0, a1, a2,   // 3 activations (one kernel row)
     input  wire signed [7:0] w0, w1, w2,   // 3 tap weights (same row)
@@ -47,7 +55,8 @@ module domofon_cnn_dw_mac_lane (
 
     // Stage 1: register inputs, form the 3 products (DSP-packable: clean
     // register -> multiply -> register, no mux on the multiplier's input)
-    logic         v1, oob_1, first_1;
+    logic         v1, first_1;
+    logic  [2:0]  oob_1;
     logic signed [15:0] p0_1, p1_1, p2_1;
     always_ff @(posedge clk) begin
         v1     <= valid;
@@ -58,29 +67,28 @@ module domofon_cnn_dw_mac_lane (
         p2_1   <= a2 * w2;
     end
 
-    // Stage 2: pair-sum p0+p1, carry p2 forward (splitting the 3-input
-    // reduction into two registered stages, matching PW's pair-sum/tree
-    // pattern rather than a single-cycle 3-input add)
-    logic         v2, oob_2, first_2;
+    // Stage 2: zero individual oob products (post-multiply, a small 2:1
+    // select each -- not the multiplier's input), then pair-sum p0+p1,
+    // carry p2 forward (splitting the 3-input reduction into two
+    // registered stages, matching PW's pair-sum/tree pattern rather than
+    // a single-cycle 3-input add)
+    logic         v2, first_2;
     logic signed [16:0] pair_2;
     logic signed [15:0] p2_2;
     always_ff @(posedge clk) begin
         v2      <= v1;
-        oob_2   <= oob_1;
         first_2 <= first_1;
-        pair_2  <= 17'(p0_1) + 17'(p1_1);
-        p2_2    <= p2_1;
+        pair_2  <= 17'(oob_1[0] ? 16'sd0 : p0_1) + 17'(oob_1[1] ? 16'sd0 : p1_1);
+        p2_2    <= oob_1[2] ? 16'sd0 : p2_1;
     end
 
-    // Stage 3: final sum, zeroed post-multiply if this row was padding
-    // (not pre-multiply -- that mux-on-the-input shape is exactly what
-    // v1's worst violator was)
+    // Stage 3: final sum
     logic         v3, first_3;
     logic signed [31:0] sum_3;
     always_ff @(posedge clk) begin
         v3      <= v2;
         first_3 <= first_2;
-        sum_3   <= oob_2 ? 32'sd0 : (32'(pair_2) + 32'(p2_2));
+        sum_3   <= 32'(pair_2) + 32'(p2_2);
     end
 
     // Stage 4: accumulate (overwrite on pixel_first, add otherwise)

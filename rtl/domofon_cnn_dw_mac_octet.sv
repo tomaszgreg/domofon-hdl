@@ -16,7 +16,7 @@ module domofon_cnn_dw_mac_octet (
 
     input  wire  [7:0]  valid,
     input  wire  [7:0]  pixel_first,
-    input  wire  [7:0]  oob,
+    input  wire  [2:0]  oob [8],
 
     input  wire signed [7:0] a0 [8], a1 [8], a2 [8],
     input  wire signed [7:0] w0 [8], w1 [8], w2 [8],
