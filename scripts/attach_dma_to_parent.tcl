@@ -101,6 +101,11 @@ set_connection_parameter_value $hough_write_irq_conn irqNumber $hough_write_irq_
 
 send_message info "domofon_dma.accel_irq is not exported in the MVP subsystem"
 
+# CNN engine control conduit: exported flat to golden_top (unique name --
+# see the reset-name-stealing trap documented in
+# attach_lpddr4b_bringup_to_parent.tcl before renaming this).
+set_interface_property cnn_ctrl EXPORT_OF ${instance_name}.cnn_ctrl
+
 sync_sysinfo_parameters
 
 set output_file [domofon_optional domofon_attach_output ""]

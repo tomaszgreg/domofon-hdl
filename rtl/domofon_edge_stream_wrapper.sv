@@ -84,7 +84,7 @@ module domofon_edge_stream_wrapper #(
   // measured ~380MB/s -- the FIFO only ever holds a burst backlog, the
   // full-frame sizing was belt-and-braces from the F2SDRAM-stall era
   // (since fixed, see dma-bottleneck-span-extender).
-  localparam int EDGE_FIFO_DEPTH = 131072;
+  localparam int EDGE_FIFO_DEPTH = 65536;   // halved to free ~32 M20K for the CNN rowbuf RAM (drain 380MB/s vs 12.5MB/s produce, still >>real depth)
   localparam int EDGE_FIFO_AW    = $clog2(EDGE_FIFO_DEPTH);
 
   logic [9:0] efifo_mem [0:EDGE_FIFO_DEPTH-1];

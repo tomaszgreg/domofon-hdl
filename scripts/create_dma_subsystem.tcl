@@ -162,6 +162,31 @@ proc add_domofon_edge_accel_component {} {
   # requires an "empty" port on the narrow side. Always 0 in RTL.
   add_instantiation_interface_port hough_out ast_hough_empty empty 2 STD_LOGIC_VECTOR Output
 
+  # CNN engine control conduit (see domofon_edge_accel_mm.sv port comment):
+  # quasi-static levels + toggle-sequence handshakes, exported flat all the
+  # way to golden_top where the CNN engine lives on the LPDDR4B axi4 clock.
+  add_instantiation_interface cnn_ctrl conduit OUTPUT
+  set_instantiation_interface_parameter_value cnn_ctrl associatedClock clk
+  set_instantiation_interface_parameter_value cnn_ctrl associatedReset reset
+  add_instantiation_interface_port cnn_ctrl cnn_mem_owner mem_owner 1 STD_LOGIC Output
+  add_instantiation_interface_port cnn_ctrl cnn_start_seq start_seq 1 STD_LOGIC Output
+  add_instantiation_interface_port cnn_ctrl cnn_blob_base blob_base 32 STD_LOGIC_VECTOR Output
+  add_instantiation_interface_port cnn_ctrl cnn_bufa bufa 32 STD_LOGIC_VECTOR Output
+  add_instantiation_interface_port cnn_ctrl cnn_bufb bufb 32 STD_LOGIC_VECTOR Output
+  add_instantiation_interface_port cnn_ctrl cnn_bufin bufin 32 STD_LOGIC_VECTOR Output
+  add_instantiation_interface_port cnn_ctrl cnn_bufout bufout 32 STD_LOGIC_VECTOR Output
+  add_instantiation_interface_port cnn_ctrl cnn_mem_addr mem_addr 32 STD_LOGIC_VECTOR Output
+  add_instantiation_interface_port cnn_ctrl cnn_mem_wdata mem_wdata 32 STD_LOGIC_VECTOR Output
+  add_instantiation_interface_port cnn_ctrl cnn_mem_wseq mem_wseq 1 STD_LOGIC Output
+  add_instantiation_interface_port cnn_ctrl cnn_mem_rseq mem_rseq 1 STD_LOGIC Output
+  add_instantiation_interface_port cnn_ctrl cnn_mem_flush_seq mem_flush_seq 1 STD_LOGIC Output
+  add_instantiation_interface_port cnn_ctrl cnn_busy busy 1 STD_LOGIC Input
+  add_instantiation_interface_port cnn_ctrl cnn_done done 1 STD_LOGIC Input
+  add_instantiation_interface_port cnn_ctrl cnn_layer layer 6 STD_LOGIC_VECTOR Input
+  add_instantiation_interface_port cnn_ctrl cnn_mem_rdata mem_rdata 32 STD_LOGIC_VECTOR Input
+  add_instantiation_interface_port cnn_ctrl cnn_mem_rack_seq mem_rack_seq 1 STD_LOGIC Input
+  add_instantiation_interface_port cnn_ctrl cnn_words_count words_count 32 STD_LOGIC_VECTOR Input
+
   # accel.irq is disabled at the component level (domofon_edge_accel_mm_hw.tcl)
   # since it's not exported in this MVP subsystem, so no matching port needs
   # to be declared here.
@@ -262,6 +287,7 @@ set_interface_property clk EXPORT_OF clk.in_clk
 set_interface_property reset EXPORT_OF reset.in_reset
 
 set_interface_property accel_csr EXPORT_OF accel.csr
+set_interface_property cnn_ctrl EXPORT_OF accel.cnn_ctrl
 
 set_interface_property dma_read_csr EXPORT_OF dma_read.csr
 set_interface_property dma_read_descriptor EXPORT_OF dma_read.descriptor_slave

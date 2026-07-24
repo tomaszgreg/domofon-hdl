@@ -40,6 +40,31 @@ module domofon_edge_accel_mm #(
   output logic        ast_hough_endofpacket,
   output logic [1:0]  ast_hough_empty, // always 0: hit words are always full 32-bit, never partial
 
+  // CNN engine control conduit (to golden_top; the engine + its AXI
+  // adapter live there on the LPDDR4B axi4 clock). Everything here is
+  // either quasi-static (bases, levels: written before use) or a
+  // toggle-sequence handshake (seq bits flip once per command; the
+  // golden_top side 2FF-synchronizes and edge-detects). Never pulse-based
+  // -- this conduit crosses clk_100 -> axi4_clk.
+  output logic        cnn_mem_owner,     // 0=lpddr4b bringup master, 1=cnn
+  output logic        cnn_start_seq,
+  output logic [31:0] cnn_blob_base,
+  output logic [31:0] cnn_bufa,
+  output logic [31:0] cnn_bufb,
+  output logic [31:0] cnn_bufin,
+  output logic [31:0] cnn_bufout,
+  output logic [31:0] cnn_mem_addr,
+  output logic [31:0] cnn_mem_wdata,
+  output logic        cnn_mem_wseq,
+  output logic        cnn_mem_rseq,
+  output logic        cnn_mem_flush_seq,
+  input  logic        cnn_busy,
+  input  logic        cnn_done,
+  input  logic [5:0]  cnn_layer,
+  input  logic [31:0] cnn_mem_rdata,
+  input  logic        cnn_mem_rack_seq,
+  input  logic [31:0] cnn_words_count,
+
   output logic        irq
 );
   assign ast_hough_empty = 2'b00;
@@ -96,6 +121,30 @@ module domofon_edge_accel_mm #(
   localparam logic [5:0] ADDR_HOUGH_MAX_VOTES     = 6'h1e;
   localparam logic [5:0] ADDR_HOUGH_HIT_COUNT     = 6'h1f;
   localparam logic [5:0] ADDR_HOUGH_DROPPED_COUNT = 6'h20;
+  // CNN engine (domofon_cnn_engine in golden_top, docs/cnn_engine_format.md).
+  // CNN_CTRL: bit0 W1P start (flips cnn_start_seq), bit1 mem_owner level.
+  // CNN_STATUS (RO): [0] busy, [1] done, [7:2] layer, [8] mem_rack_seq.
+  // Trickle memory access (HPS <-> LPDDR4B through the engine's port):
+  // write: set MEM_ADDR once, then repeat { write MEM_WDATA } -- each
+  //   WDATA write flips cnn_mem_wseq and auto-increments MEM_ADDR by 4;
+  //   the golden_top loader stages 8 words and issues a 32B strobed write
+  //   on the 8th (or on CMD.flush for a partial tail).
+  // read: set MEM_ADDR, write CMD.bit0 (flips rseq), poll STATUS.rack_seq
+  //   toggle, read MEM_RDATA. CNN_WORDS counts accepted trickle words for
+  //   end-of-transfer verification (CDC pacing is safe by construction --
+  //   LW-bridge write spacing >> 2FF sync -- but verify, don't trust).
+  localparam logic [5:0] ADDR_CNN_CTRL     = 6'h21;
+  localparam logic [5:0] ADDR_CNN_STATUS   = 6'h22;
+  localparam logic [5:0] ADDR_CNN_BLOB     = 6'h23;
+  localparam logic [5:0] ADDR_CNN_BUFA     = 6'h24;
+  localparam logic [5:0] ADDR_CNN_BUFB     = 6'h25;
+  localparam logic [5:0] ADDR_CNN_BUFIN    = 6'h26;
+  localparam logic [5:0] ADDR_CNN_BUFOUT   = 6'h27;
+  localparam logic [5:0] ADDR_CNN_MEM_ADDR = 6'h28;
+  localparam logic [5:0] ADDR_CNN_MEM_WDATA= 6'h29;
+  localparam logic [5:0] ADDR_CNN_MEM_CMD  = 6'h2a;
+  localparam logic [5:0] ADDR_CNN_MEM_RDATA= 6'h2b;
+  localparam logic [5:0] ADDR_CNN_WORDS    = 6'h2c;
   localparam int MAX_WIDTH_LIMIT = (MAX_WIDTH > 65535) ? 65535 : MAX_WIDTH;
 
   logic [31:0] cycle_counter;
@@ -250,6 +299,18 @@ module domofon_edge_accel_mm #(
       cfg_hough_enable <= 1'b0;
       cfg_hough_mode_dump <= 1'b0;
       cfg_hough_max_votes <= 32'd100000;
+      cnn_mem_owner <= 1'b0;
+      cnn_start_seq <= 1'b0;
+      cnn_blob_base <= 32'd0;
+      cnn_bufa <= 32'd0;
+      cnn_bufb <= 32'd0;
+      cnn_bufin <= 32'd0;
+      cnn_bufout <= 32'd0;
+      cnn_mem_addr <= 32'd0;
+      cnn_mem_wdata <= 32'd0;
+      cnn_mem_wseq <= 1'b0;
+      cnn_mem_rseq <= 1'b0;
+      cnn_mem_flush_seq <= 1'b0;
     end else begin
       if (frame_start_accept) begin
         status_busy <= 1'b1;
@@ -318,6 +379,28 @@ module domofon_edge_accel_mm #(
             cfg_hough_mode_dump <= avs_writedata[1];
           end
           ADDR_HOUGH_MAX_VOTES: cfg_hough_max_votes <= avs_writedata;
+          ADDR_CNN_CTRL: begin
+            if (avs_writedata[0])
+              cnn_start_seq <= ~cnn_start_seq;
+            cnn_mem_owner <= avs_writedata[1];
+          end
+          ADDR_CNN_BLOB:   cnn_blob_base <= avs_writedata;
+          ADDR_CNN_BUFA:   cnn_bufa      <= avs_writedata;
+          ADDR_CNN_BUFB:   cnn_bufb      <= avs_writedata;
+          ADDR_CNN_BUFIN:  cnn_bufin     <= avs_writedata;
+          ADDR_CNN_BUFOUT: cnn_bufout    <= avs_writedata;
+          ADDR_CNN_MEM_ADDR: cnn_mem_addr <= avs_writedata;
+          ADDR_CNN_MEM_WDATA: begin
+            cnn_mem_wdata <= avs_writedata;
+            cnn_mem_wseq  <= ~cnn_mem_wseq;
+            cnn_mem_addr  <= cnn_mem_addr + 32'd4;
+          end
+          ADDR_CNN_MEM_CMD: begin
+            if (avs_writedata[0])
+              cnn_mem_rseq <= ~cnn_mem_rseq;
+            if (avs_writedata[1])
+              cnn_mem_flush_seq <= ~cnn_mem_flush_seq;
+          end
           default: begin
           end
         endcase
@@ -363,6 +446,17 @@ module domofon_edge_accel_mm #(
         ADDR_HOUGH_MAX_VOTES: avs_readdata = cfg_hough_max_votes;
         ADDR_HOUGH_HIT_COUNT: avs_readdata = hough_hit_count;
         ADDR_HOUGH_DROPPED_COUNT: avs_readdata = hough_dropped_count;
+        ADDR_CNN_CTRL:      avs_readdata = {30'd0, cnn_mem_owner, 1'b0};
+        ADDR_CNN_STATUS:    avs_readdata = {23'd0, cnn_mem_rack_seq,
+                                            cnn_layer, cnn_done, cnn_busy};
+        ADDR_CNN_BLOB:      avs_readdata = cnn_blob_base;
+        ADDR_CNN_BUFA:      avs_readdata = cnn_bufa;
+        ADDR_CNN_BUFB:      avs_readdata = cnn_bufb;
+        ADDR_CNN_BUFIN:     avs_readdata = cnn_bufin;
+        ADDR_CNN_BUFOUT:    avs_readdata = cnn_bufout;
+        ADDR_CNN_MEM_ADDR:  avs_readdata = cnn_mem_addr;
+        ADDR_CNN_MEM_RDATA: avs_readdata = cnn_mem_rdata;
+        ADDR_CNN_WORDS:     avs_readdata = cnn_words_count;
         default: avs_readdata = 32'd0;
       endcase
     end
