@@ -202,6 +202,7 @@ module tb_domofon_cnn_engine;
     endfunction
 
     byte unsigned exp_fc [];
+    time t_start;
 
     initial begin
         string blob_path, gold_dir;
@@ -227,10 +228,16 @@ module tb_domofon_cnn_engine;
         rst_n = 1;
         repeat (2) @(negedge clk);
         start = 1;
+        t_start = $time;
         @(negedge clk);
         start = 0;
 
         wait (done);
+        begin
+            automatic real cyc = real'(($time - t_start)) / 10.0; // 10ns/cycle
+            $display("INFERENCE CYCLES: %.0f (@310MHz=%.2fms @150MHz=%.2fms)",
+                     cyc, cyc/310.0e3, cyc/150.0e3);
+        end
         @(negedge clk);
 
         for (int unsigned i = 0; i < exp_fc.size(); i++) begin
