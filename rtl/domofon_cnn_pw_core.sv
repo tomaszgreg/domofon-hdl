@@ -40,7 +40,19 @@
 `default_nettype none
 
 module domofon_cnn_pw_core #(
-    parameter int MaxPix = 8
+    // EXPERIMENT (2026-07-25): 8 -> 16. Weights are re-streamed from DDR
+    // for every pixel block (P_W_RD/P_W_PUSH inside the engine's per-block
+    // loop, only a 2x16-beat double buffer on this side) -- measured real
+    // weight traffic is ~76MB/inference at MaxPix=8, ~4x the blob size,
+    // and dominates inference time. Bigger blocks divide the re-stream
+    // count. 32 was tried first and DID NOT FIT: the acc[] register array
+    // + its per-lane 32:1 read muxes pushed the design to 5398 LABs vs
+    // the device's 4680 (fitter hard-stop). 16 halves the blowup (8K acc
+    // regs, 16:1 muxes) while still halving weight traffic vs 8. Going
+    // wider needs the acc storage moved to M20K RAM first (1R1W maps onto
+    // the s3b-read/s4-write pipeline; clear becomes a 32-cycle sweep in
+    // S_WAIT) -- queued as follow-up, not rushed into this round.
+    parameter int MaxPix = 16
 ) (
     input  wire         clk,
     input  wire         rst_n,
@@ -161,11 +173,14 @@ module domofon_cnn_pw_core #(
     // ------------------------------------------------------------------
     logic [11:0] ict;
     logic [5:0]  pix;
-    logic [1:0]  kk;                 // 8-wide MAC sub-step (0..3 covers 32 in)
+    logic        kk;                 // 16-wide MAC sub-step (0..1 covers 32 in) --
+                                      // EXPERIMENT 2026-07-25: was [1:0] 8-wide
+                                      // (0..3), halved to test higher PW
+                                      // parallelism (see pw_mac_lane.sv header)
 
     // domofon_cnn_pw_mac_lane's accumulate-select fix (registering acc[pix]
     // before the add) needs the SAME pix slot revisited no sooner than its
-    // 5-stage pipeline depth -- true whenever cfg_n_pix >= 5 (pix cycles
+    // pipeline depth -- true whenever cfg_n_pix >= that depth (pix cycles
     // through all of them before kk advances), but FC layers run with
     // cfg_n_pix == 1 (a single feature-vector "pixel"), where consecutive
     // issues would hit the SAME slot every cycle: a real read-before-write-
@@ -175,7 +190,12 @@ module domofon_cnn_pw_core #(
     // shape of the wb_comp_sel bug above). Padding cycles below stretch the
     // revisit period out to the pipeline's minimum without changing which
     // pix values actually get valid MAC issues.
-    wire [5:0] pix_bound  = (cfg_n_pix < 6'd5) ? 6'd5 : cfg_n_pix;
+    //
+    // EXPERIMENT 2026-07-25: pw_mac_lane's pipeline grew from 5 to 6 stages
+    // (added 16->8 reduction level for the 16-wide widening) -- floor
+    // raised from 5 to 6 to match, otherwise FC layers (cfg_n_pix==1) would
+    // revisit the same acc[] slot one cycle before its write lands.
+    wire [5:0] pix_bound  = (cfg_n_pix < 6'd6) ? 6'd6 : cfg_n_pix;
     // padding cycles (pix >= cfg_n_pix) need no weight/activation data --
     // they must advance unconditionally. tile_consumed frees wb_full as
     // soon as the last REAL issue happens (pix==cfg_n_pix-1), which is
@@ -185,7 +205,7 @@ module domofon_cnn_pw_core #(
     wire       in_padding = (pix >= cfg_n_pix);
     wire       a_step_raw = (state == S_RUN) && (in_padding || wb_full[wb_comp_sel]);
     wire       a_step     = (state == S_RUN) && wb_full[wb_comp_sel] && !in_padding;
-    assign tile_consumed = a_step && (pix == cfg_n_pix - 6'd1) && (kk == 2'd3);
+    assign tile_consumed = a_step && (pix == cfg_n_pix - 6'd1) && (kk == 1'b1);
 
     // Stage A0: register the activation address computation itself, one
     // cycle before it feeds act_mem's read -- v1 combined pix*cfg_in_tiles
@@ -195,7 +215,7 @@ module domofon_cnn_pw_core #(
     // FSM counters (which may have already moved on).
     logic         a0_valid;
     logic [5:0]   a0_pix;
-    logic [1:0]   a0_kk;
+    logic         a0_kk;
     logic [10:0]  a0_addr;
     logic         a0_comp_sel;
     always_ff @(posedge clk) begin
@@ -204,12 +224,12 @@ module domofon_cnn_pw_core #(
         a0_kk    <= kk;
         a0_addr  <= 11'((32'(pix) * 32'(cfg_in_tiles)) + 32'(ict));
         // tag wb_comp_sel alongside the other stage-A0 fields: on the last
-        // issue of a tile (pix==n_pix-1 && kk==3), the FSM flips
+        // issue of a tile (pix==n_pix-1 && kk==1), the FSM flips
         // wb_comp_sel in this SAME cycle (visible next cycle) -- stage A1
         // reading the live wb_comp_sel one cycle later would then pick up
         // the NEW buffer instead of the one this transaction actually
         // used, corrupting exactly that one issue (caught via ACCW tracing
-        // showing only the pix==n_pix-1,kk==3 write landing as X).
+        // showing only the pix==n_pix-1,kk==1 write landing as X).
         a0_comp_sel <= wb_comp_sel;
     end
 
@@ -217,25 +237,25 @@ module domofon_cnn_pw_core #(
     // the weight slice for this kk from the tagged buffer
     logic         s1_valid;
     logic [5:0]   s1_pix;
-    logic [1:0]   s1_kk;
-    logic [63:0]  s1_w [16];
+    logic         s1_kk;
+    logic [127:0] s1_w [16];
     logic [255:0] s1_act;
     always_ff @(posedge clk) begin
         s1_valid <= a0_valid;
         s1_pix   <= a0_pix;
         s1_kk    <= a0_kk;
         for (int l = 0; l < 16; l++)
-            s1_w[l] <= wbuf[a0_comp_sel][l][a0_kk*64 +: 64];
+            s1_w[l] <= wbuf[a0_comp_sel][l][a0_kk*128 +: 128];
         s1_act <= act_mem[a0_addr];
     end
 
     // activation byte slice is identical for every lane (same input
     // channels feed every output channel this cycle); only the weight
     // slice differs per lane.
-    logic signed [7:0] shared_a [8];
+    logic signed [7:0] shared_a [16];
     generate
-        for (genvar k = 0; k < 8; k++) begin : g_ashare
-            assign shared_a[k] = signed'(s1_act[s1_kk*64 + k*8 +: 8]);
+        for (genvar k = 0; k < 16; k++) begin : g_ashare
+            assign shared_a[k] = signed'(s1_act[s1_kk*128 + k*8 +: 8]);
         end
     endgenerate
 
@@ -253,14 +273,14 @@ module domofon_cnn_pw_core #(
     logic signed [31:0] acc [16][MaxPix];
     generate
         for (genvar gl = 0; gl < 16; gl++) begin : g_lane
-            logic signed [7:0] lane_w [8];
-            for (genvar k = 0; k < 8; k++) begin : g_wslice
+            logic signed [7:0] lane_w [16];
+            for (genvar k = 0; k < 16; k++) begin : g_wslice
                 assign lane_w[k] = signed'(s1_w[gl][k*8 +: 8]);
             end
             domofon_cnn_pw_mac_lane #(.MaxPix(MaxPix)) u_lane (
                 .clk(clk), .rst_n(rst_n),
                 .clear(clear_r),
-                .valid(s1_valid), .pix(s1_pix[2:0]),
+                .valid(s1_valid), .pix(s1_pix[4:0]),
                 .w(lane_w), .a(shared_a),
                 .acc(acc[gl])
             );
@@ -273,26 +293,30 @@ module domofon_cnn_pw_core #(
     logic [5:0] dpix;               // drain pixel (int8 + raw)
     logic [4:0] dlane;              // drain lane 0..15 (int8 inner, raw outer)
 
-    // Single shared requant unit (int8 mode): drained one lane per cycle,
-    // pixel-outer/lane-inner, results assembled into the 128-bit beat.
+    // EXPERIMENT (2026-07-25): int8 drain parallelized 1 -> 4 lanes/cycle.
+    // The serial 1-value/cycle drain was ~7M cycles across the whole
+    // network (one cycle per output value, PW+DW combined) -- second
+    // largest cost after weight re-streaming. Four requant units drain a
+    // 4-lane group per cycle (dlane steps 0,4,8,12), same
+    // register-the-indexed-read-first discipline per unit. The per-unit
+    // read muxes get SHALLOWER, not deeper: each unit's lane index is
+    // {dlane[3:2], j} with j a per-unit constant, a 4:1 group select
+    // instead of the old 16:1 full-lane select.
     wire         rq_issue = (state == S_DRAIN) && !cfg_raw_out;
 
-    // explicit register stage before feeding u_rq: the index-selected
-    // par_cur[dlane]/acc[dlane][dpix] reads must land in their own
-    // register before requant's bias add consumes them, not combined
-    // with the index read in the same cycle (same shape as DW core's
-    // acc32-drain fix).
     logic        rq_issue_d;
-    logic [4:0]  lane_d [8];
-    logic [96:0] rq_par_d;
-    logic signed [31:0] rq_mac_d;
+    logic [4:0]  lane_d [8];         // BASE lane of the group (0,4,8,12)
+    logic [96:0] rq_par_d [4];
+    logic signed [31:0] rq_mac_d [4];
     logic [5:0]  pix_d [8];
     logic [6:0]  oct_d [8];
     always_ff @(posedge clk) begin
         rq_issue_d <= rq_issue;
         lane_d[0]  <= dlane;
-        rq_par_d   <= par_cur[dlane[3:0]];
-        rq_mac_d   <= acc[dlane[3:0]][dpix];
+        for (int j = 0; j < 4; j++) begin
+            rq_par_d[j] <= par_cur[{dlane[3:2], 2'(j)}];
+            rq_mac_d[j] <= acc[{dlane[3:2], 2'(j)}][dpix];
+        end
         pix_d[0]   <= dpix;
         oct_d[0]   <= oct;
         for (int i = 1; i < 8; i++) begin
@@ -302,18 +326,26 @@ module domofon_cnn_pw_core #(
         end
     end
 
-    logic        rq_ov;
-    logic signed [7:0] rq_oq;
-    domofon_cnn_requant u_rq (
-        .clk(clk), .in_valid(rq_issue_d), .mac_sum(rq_mac_d),
-        .bias(rq_par_d[96:65]), .m_pos(rq_par_d[64:49]),
-        .m_neg(rq_par_d[48:32]), .sh_pos(rq_par_d[31:26]),
-        .sh_neg(rq_par_d[25:20]), .out_valid(rq_ov), .out_q(rq_oq)
-    );
+    // 4 requant units, identical latency -- unit 0's out_valid is the
+    // group marker (all four fire together)
+    logic [3:0]  rq_ov;
+    logic signed [7:0] rq_oq [4];
+    generate
+        for (genvar rq = 0; rq < 4; rq++) begin : g_rq
+            domofon_cnn_requant u_rq (
+                .clk(clk), .in_valid(rq_issue_d), .mac_sum(rq_mac_d[rq]),
+                .bias(rq_par_d[rq][96:65]), .m_pos(rq_par_d[rq][64:49]),
+                .m_neg(rq_par_d[rq][48:32]), .sh_pos(rq_par_d[rq][31:26]),
+                .sh_neg(rq_par_d[rq][25:20]), .out_valid(rq_ov[rq]), .out_q(rq_oq[rq])
+            );
+        end
+    endgenerate
 
     logic [127:0] out_asm;
     always_ff @(posedge clk) begin
-        if (rq_ov) out_asm[lane_d[7]*8 +: 8] <= rq_oq;
+        if (rq_ov[0])
+            for (int j = 0; j < 4; j++)
+                out_asm[(lane_d[7] + 5'(j))*8 +: 8] <= rq_oq[j];
     end
 
     // raw (FC) output path: same proactive fix as requant's bias add --
@@ -347,7 +379,7 @@ module domofon_cnn_pw_core #(
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) rq_inflight <= '0;
         else begin
-            unique case ({rq_issue_d, rq_ov})
+            unique case ({rq_issue_d, rq_ov[0]})
                 2'b10: rq_inflight <= rq_inflight + 4'd1;
                 2'b01: rq_inflight <= rq_inflight - 4'd1;
                 default: ;
@@ -355,7 +387,9 @@ module domofon_cnn_pw_core #(
         end
     end
 
-    // int8 output: emit the assembled beat when lane 15's result lands
+    // int8 output: emit the assembled beat when the last group (lanes
+    // 12..15) lands -- its 4 bytes come straight from the requant
+    // outputs, the lower 12 from out_asm
     logic         int8_valid;
     logic [127:0] int8_data;
     logic [5:0]   int8_pix;
@@ -364,9 +398,9 @@ module domofon_cnn_pw_core #(
         if (!rst_n) int8_valid <= 1'b0;
         else begin
             int8_valid <= 1'b0;
-            if (rq_ov && lane_d[7] == 5'd15) begin
+            if (rq_ov[0] && lane_d[7] == 5'd12) begin
                 int8_valid <= 1'b1;
-                int8_data  <= {rq_oq, out_asm[119:0]};
+                int8_data  <= {rq_oq[3], rq_oq[2], rq_oq[1], rq_oq[0], out_asm[95:0]};
                 int8_pix   <= pix_d[7];
                 int8_oct   <= oct_d[7];
             end
@@ -429,8 +463,8 @@ module domofon_cnn_pw_core #(
                             pix <= pix + 6'd1;
                         end else begin
                             pix <= '0;
-                            if (kk != 2'd3) begin
-                                kk <= kk + 2'd1;
+                            if (kk != 1'b1) begin
+                                kk <= kk + 1'b1;
                             end else begin
                                 kk <= '0;
                                 wb_comp_sel <= ~wb_comp_sel;
@@ -464,12 +498,16 @@ module domofon_cnn_pw_core #(
                     end
                 end
                 S_DRAIN: begin
-                    if (dlane == 5'd15) begin
+                    // int8 mode: 4-lane groups per cycle (dlane 0,4,8,12);
+                    // raw/FC mode: unchanged serial 1/cycle (128 values
+                    // total per inference -- not worth parallelizing, and
+                    // the raw path's out_raw port is one value wide)
+                    if (cfg_raw_out ? (dlane == 5'd15) : (dlane == 5'd12)) begin
                         dlane <= '0;
                         if (dpix == cfg_n_pix - 6'd1) state <= S_WAIT;
                         else dpix <= dpix + 6'd1;
                     end else begin
-                        dlane <= dlane + 5'd1;
+                        dlane <= dlane + (cfg_raw_out ? 5'd1 : 5'd4);
                     end
                 end
                 S_WAIT: begin

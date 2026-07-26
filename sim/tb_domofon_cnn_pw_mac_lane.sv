@@ -13,16 +13,16 @@
 
 module tb_domofon_cnn_pw_mac_lane;
 
-    localparam int MaxPix = 8;
+    localparam int MaxPix = 16;
 
     logic clk = 0;
     always #(3.226/2) clk = ~clk;
 
     logic rst_n = 0;
     logic clear, valid;
-    logic [2:0] pix;
-    logic signed [7:0] w [8];
-    logic signed [7:0] a [8];
+    logic [4:0] pix;
+    logic signed [7:0] w [16];
+    logic signed [7:0] a [16];
     logic signed [31:0] acc [MaxPix];
 
     domofon_cnn_pw_mac_lane #(.MaxPix(MaxPix)) dut (
@@ -35,20 +35,21 @@ module tb_domofon_cnn_pw_mac_lane;
     int unsigned errors = 0;
     int unsigned issues = 0;
 
-    // 5-stage pipeline (v1's 4 + 1 for the fix) -- issue-to-landed-in-acc
+    // 6-stage pipeline (v1's 4 + 1 for the acc-select fix + 1 for the
+    // 16-wide reduction's extra 16->8 level) -- issue-to-landed-in-acc
     // latency; wait this many cycles after the last issue before comparing
-    localparam int LATENCY = 5;
+    localparam int LATENCY = 6;
 
-    task automatic issue(input logic [2:0] p_pix, input logic signed [7:0] p_w [8], input logic signed [7:0] p_a [8]);
+    task automatic issue(input logic [4:0] p_pix, input logic signed [7:0] p_w [16], input logic signed [7:0] p_a [16]);
         automatic logic signed [31:0] dot;
         dot = 0;
-        for (int k = 0; k < 8; k++)
+        for (int k = 0; k < 16; k++)
             dot += 32'(16'(signed'(p_w[k])) * 16'(signed'(p_a[k])));
         ref_acc[p_pix] = ref_acc[p_pix] + dot;
         issues++;
         @(negedge clk);
         valid <= 1'b1; pix <= p_pix;
-        for (int k = 0; k < 8; k++) begin w[k] <= p_w[k]; a[k] <= p_a[k]; end
+        for (int k = 0; k < 16; k++) begin w[k] <= p_w[k]; a[k] <= p_a[k]; end
     endtask
 
     task automatic do_clear();
@@ -71,7 +72,7 @@ module tb_domofon_cnn_pw_mac_lane;
     initial begin
         for (int p = 0; p < MaxPix; p++) ref_acc[p] = 0;
         clear = 1'b0; valid = 1'b0; pix = '0;
-        for (int k = 0; k < 8; k++) begin w[k] = '0; a[k] = '0; end
+        for (int k = 0; k < 16; k++) begin w[k] = '0; a[k] = '0; end
         rst_n = 0;
         repeat (3) @(posedge clk);
         rst_n = 1;
@@ -84,12 +85,12 @@ module tb_domofon_cnn_pw_mac_lane;
 
         // directed: one issue per slot, distinct values, then check all
         for (int p = 0; p < MaxPix; p++) begin
-            automatic logic signed [7:0] wv [8], av [8];
-            for (int k = 0; k < 8; k++) begin
+            automatic logic signed [7:0] wv [16], av [16];
+            for (int k = 0; k < 16; k++) begin
                 wv[k] = 8'(p*10 + k);
                 av[k] = 8'(k - p);
             end
-            issue(3'(p), wv, av);
+            issue(5'(p), wv, av);
         end
         @(negedge clk); valid <= 1'b0;
         repeat (LATENCY + 2) @(posedge clk);
@@ -98,12 +99,12 @@ module tb_domofon_cnn_pw_mac_lane;
         // second pass over all slots -- exercises real accumulation (add
         // to existing acc[], not just first-write)
         for (int p = 0; p < MaxPix; p++) begin
-            automatic logic signed [7:0] wv [8], av [8];
-            for (int k = 0; k < 8; k++) begin
+            automatic logic signed [7:0] wv [16], av [16];
+            for (int k = 0; k < 16; k++) begin
                 wv[k] = 8'sd1 - 8'(k);
                 av[k] = 8'(p + k);
             end
-            issue(3'(p), wv, av);
+            issue(5'(p), wv, av);
         end
         @(negedge clk); valid <= 1'b0;
         repeat (LATENCY + 2) @(posedge clk);
@@ -117,12 +118,12 @@ module tb_domofon_cnn_pw_mac_lane;
         // randomized back-to-back: cycle pix 0..7 repeatedly (matching
         // real drain usage), issue every single cycle
         for (int i = 0; i < 3000; i++) begin
-            automatic logic signed [7:0] wv [8], av [8];
-            for (int k = 0; k < 8; k++) begin
+            automatic logic signed [7:0] wv [16], av [16];
+            for (int k = 0; k < 16; k++) begin
                 wv[k] = $urandom;
                 av[k] = $urandom;
             end
-            issue(3'(i % MaxPix), wv, av);
+            issue(5'(i % MaxPix), wv, av);
         end
         @(negedge clk); valid <= 1'b0;
         repeat (LATENCY + 2) @(posedge clk);

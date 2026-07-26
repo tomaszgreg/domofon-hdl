@@ -21,10 +21,17 @@ module tb_domofon_cnn_dw_mac_lane;
     logic signed [31:0] acc;
     logic acc_valid;
 
+    // row_last/acc_final (threaded through the same pipeline as
+    // pixel_first/acc_valid, added to fix a caller-side acc32-capture race
+    // in domofon_cnn_dw_core -- see that file's history) aren't exercised
+    // by this lane-level testbench's own reference model; tie row_last low
+    // and leave acc_final unconnected, matching this file's existing scope
+    // (acc/acc_valid bit-exactness against the reference model below).
     domofon_cnn_dw_mac_lane dut (
-        .clk(clk), .valid(valid), .pixel_first(pixel_first), .oob(oob),
+        .clk(clk), .valid(valid), .pixel_first(pixel_first), .row_last(1'b0),
+        .oob(oob),
         .a0(a0), .a1(a1), .a2(a2), .w0(w0), .w1(w1), .w2(w2),
-        .acc(acc), .acc_valid(acc_valid)
+        .acc(acc), .acc_valid(acc_valid), .acc_final()
     );
 
     // reference model

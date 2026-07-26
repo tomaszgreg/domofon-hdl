@@ -146,24 +146,47 @@ module domofon_cnn_engine (
     // ------------------------------------------------------------------
     // output-write FIFO (pushed by the collect block, popped by mem ctrl)
     // ------------------------------------------------------------------
-    localparam int OfDepth = 64;
+    // EXPERIMENT (2026-07-25): 64 -> 128 alongside the bigger pixel blocks +
+    // 4x-parallel drains -- a full oc-tile drain burst now lands np
+    // entries (one beat per pixel) at 1 beat / 4 cycles, and two adjacent
+    // oc tiles' bursts can overlap the FIFO before writes (~10 cycles
+    // each, write-priority) catch up; 64 was projected to peak within a
+    // few entries of full. There is NO overflow check on the push side
+    // (silent data loss), so the margin has to come from capacity.
+    localparam int OfDepth = 128;
     logic [255:0] of_data [OfDepth];
     logic [31:0]  of_addr [OfDepth];
     logic [31:0]  of_strb [OfDepth];
-    logic [6:0]   of_wr, of_rd;
+    logic [7:0]   of_wr, of_rd;
     wire          of_empty = (of_wr == of_rd);
 
     logic [31:0] blk_base_pix;
     logic [31:0] cur_tile;
+    logic        dw_tile_tog;  // flips once per D_TILE entry (see collect
+                                // pipeline's dw_byteoff_r below)
     logic [31:0] fc_stage [8];
     logic [2:0]  fc_stage_cnt;
     logic [31:0] fc_word_idx;
     logic        collect_reset;
 
+    // DW output byte offset (gpix*out_cpad + tile*32), maintained as a
+    // running counter instead of recomputed via two multiplies per pixel.
+    // DW emits pixels in strict raster order (x 0..w-1 per row, then y),
+    // and the output buffer is row-major too, so successive pixels' byte
+    // offsets differ by exactly out_cpad every single time -- no per-pixel
+    // multiply needed, just an add of a per-layer-constant stride. Reset to
+    // tile*32 (a cheap shift, not a real multiply) once per tile pass at
+    // D_TILE entry, far from any timing-critical cycle. This is what
+    // actually eliminated the 152MHz "c1_gpix"/mult_0 bottleneck below --
+    // splitting the multiply into its own stage (the existing 3-stage
+    // collect pipeline) was never going to help a multiply that isn't
+    // needed in the hot path to begin with.
+    logic [31:0] dw_byteoff_r;
+
     // 3-stage collect pipeline: the output byte address needs a multiply
-    // (gpix*out_cpad, and for dw also y*d_out_w) which -- combined with the
-    // adds and the of_addr RAM write in one cycle -- was the 17.6ns critical
-    // path. Split each multiply into its own registered stage. Outputs are
+    // (gpix*out_cpad) for pw/fc modes, which -- combined with the adds and
+    // the of_addr RAM write in one cycle -- was the 17.6ns critical path.
+    // Split each multiply into its own registered stage. Outputs are
     // sparse (>=1 cycle apart in the serial drains) so the added latency is
     // free; S_NEXT waits for the pipeline to drain via collect_busy.
     // mode: 0 = pw int8 (16B half-word), 1 = dw (full 32B), 2 = fc (full 32B)
@@ -171,16 +194,27 @@ module domofon_cnn_engine (
     logic [1:0]  c1_mode, c1b_mode, c2_mode, c3_mode;
     logic [255:0] c1_data, c1b_data, c2_data, c3_data;
     logic [31:0] c1_gpix, c1b_mul, c2_byteoff;
-    logic [31:0] c1_oct, c1_tile, c1_fcidx;
-    logic [31:0] c1b_oct, c1b_tile, c1b_fcidx;
+    logic [31:0] c1_oct, c1_fcidx;
+    logic [31:0] c1b_oct, c1b_fcidx;
     logic [31:0] c3_addr, c3_strb;
     wire         collect_busy = c1_valid | c1b_valid | c2_valid | c3_valid;
+
+    // local shadow of dw_tile_tog (driven by the main FSM, toggled once per
+    // D_TILE entry -- see below) to detect a new DW tile pass starting.
+    // Deliberately NOT comparing cur_tile's own value: two single-tile DW
+    // layers back to back would both have cur_tile==0, so a value-based
+    // shadow could miss the boundary between them. A toggle always flips
+    // on every real tile-pass start regardless of what cur_tile's value
+    // happens to be.
+    logic dw_tile_tog_shadow;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             of_wr <= '0;
             fc_stage_cnt <= '0;
             fc_word_idx <= '0;
+            dw_byteoff_r <= '0;
+            dw_tile_tog_shadow <= 1'b0;
             c1_valid <= 1'b0; c1b_valid <= 1'b0; c2_valid <= 1'b0; c3_valid <= 1'b0;
         end else begin
             c1_valid <= 1'b0;
@@ -188,9 +222,18 @@ module domofon_cnn_engine (
                 of_wr <= '0;
                 fc_stage_cnt <= '0;
                 fc_word_idx <= '0;
+                dw_byteoff_r <= '0;
+                dw_tile_tog_shadow <= dw_tile_tog;
                 c1_valid <= 1'b0; c1b_valid <= 1'b0; c2_valid <= 1'b0; c3_valid <= 1'b0;
             end else begin
                 // ---- input stage: gather outputs, one mult (dw gpix) ----
+                if (dw_tile_tog != dw_tile_tog_shadow) begin
+                    // new DW tile pass started: reset the running byte
+                    // offset to tile*32 (cheap shift, rare event -- happens
+                    // once per tile, nowhere near the per-pixel hot path)
+                    dw_tile_tog_shadow <= dw_tile_tog;
+                    dw_byteoff_r        <= cur_tile << 5;
+                end
                 if (pw_out_valid && !pw_raw) begin
                     c1_valid <= 1'b1;
                     c1_mode  <= 2'd0;
@@ -213,18 +256,28 @@ module domofon_cnn_engine (
                 end else if (dw_out_valid) begin
                     c1_valid <= 1'b1;
                     c1_mode  <= 2'd1;
-                    c1_gpix  <= 32'(dw_out_y) * d_out_w + 32'(dw_out_x);
-                    c1_tile  <= cur_tile;
+                    c1_gpix  <= dw_byteoff_r;   // already the full byte offset
                     c1_data  <= dw_out_data;
+                    dw_byteoff_r <= dw_byteoff_r + out_cpad;
                 end
 
-                // ---- stage 1b: the gpix*out_cpad multiply, isolated ----
+                // ---- stage 1b: the gpix*out_cpad multiply, isolated (pw/fc
+                // only -- dw's c1_gpix is already the full byte offset, see
+                // dw_byteoff_r above, so it just rides through unchanged) ----
+                // c1_gpix/out_cpad are declared 32-bit but any realistic
+                // layer's pixel index / padded-channel-count fit comfortably
+                // in 14/11 bits (same reasoning as dv_icp's narrowing above)
+                // -- forced to fabric logic (c1b_mul below, to keep it clear
+                // of the cross-instance DSP cascade that plagues the DW/PW
+                // MAC lanes; see the DSP_BLOCK_BALANCING_IMPLEMENTATION
+                // comment in golden_top.qsf), a full 32x32 multiply was too
+                // slow for one cycle at 250MHz (same class of issue dv_icp
+                // had before its own narrowing); a 14x11 is not.
                 c1b_valid <= c1_valid;
                 c1b_mode  <= c1_mode;
                 c1b_data  <= c1_data;
-                c1b_mul   <= c1_gpix * out_cpad;
+                c1b_mul   <= (c1_mode == 2'd1) ? c1_gpix : (32'(c1_gpix[13:0]) * 32'(out_cpad[10:0]));
                 c1b_oct   <= c1_oct;
-                c1b_tile  <= c1_tile;
                 c1b_fcidx <= c1_fcidx;
 
                 // ---- stage 2: add the (shift-only) offset -> byteoff ----
@@ -233,7 +286,7 @@ module domofon_cnn_engine (
                 c2_data  <= c1b_data;
                 unique case (c1b_mode)
                     2'd0: c2_byteoff <= c1b_mul + (c1b_oct << 4);
-                    2'd1: c2_byteoff <= c1b_mul + (c1b_tile << 5);
+                    2'd1: c2_byteoff <= c1b_mul;           // already complete
                     default: c2_byteoff <= c1b_fcidx << 5; // fc: shift only
                 endcase
 
@@ -252,23 +305,53 @@ module domofon_cnn_engine (
 
                 // ---- push into the output FIFO ----
                 if (c3_valid) begin
-                    of_addr[of_wr[5:0]] <= c3_addr;
-                    of_strb[of_wr[5:0]] <= c3_strb;
-                    of_data[of_wr[5:0]] <= c3_data;
-                    of_wr <= of_wr + 7'd1;
+                    of_addr[of_wr[6:0]] <= c3_addr;
+                    of_strb[of_wr[6:0]] <= c3_strb;
+                    of_data[of_wr[6:0]] <= c3_data;
+                    of_wr <= of_wr + 8'd1;
                 end
             end
         end
     end
 
     // ------------------------------------------------------------------
-    // memory controller: write-priority, single outstanding read
+    // memory controller: write-priority, single outstanding read, plus a
+    // pipelined STREAM read mode (EXPERIMENT 2026-07-25 round 3).
+    //
+    // The FSM's per-beat request/response ping-pong (P_W_RD <-> P_W_PUSH
+    // etc.) cost ~5-7 cycles per 32B beat even when mem_cdc's cnn-side
+    // burst buffer had the data locally -- across ~1.2M weight beats per
+    // inference that alone was ~40-55ms. Stream mode issues the NEXT
+    // sequential read as soon as the port ACCEPTS the previous one
+    // (req_ready) instead of waiting for its response; against buf hits
+    // (ready+resp one cycle after issue) this sustains ~2 cycles/beat
+    // with the bridge completely unchanged. Each beat still lands as a
+    // normal rd_done/rd_data pulse, in issue order (the bridge is
+    // single-outstanding-friendly and strictly ordered).
+    //
+    // Contract with the FSM: rd_stream_start is a 1-cycle pulse with
+    // rd_stream_addr/len latched here on that pulse; the FSM only pulses
+    // it when (a) no single-beat read is pending, (b) of_empty (write
+    // backlog drains BETWEEN streams -- preserves the write-priority
+    // discipline; a stream, once started, owns the port), and (c) the
+    // sink is guaranteed ready for every beat of the whole stream (wbuf
+    // slot free / act_mem write port -- both accept 1/cycle
+    // unconditionally in the states that stream).
     // ------------------------------------------------------------------
     logic        rd_req;         // level from FSM
     logic [31:0] rd_addr;
     logic        rd_inflight;
     logic        rd_done;        // 1-cycle pulse with rd_data valid
     logic [255:0] rd_data;
+
+    logic        rd_stream_start;  // 1-cycle pulse from FSM
+    logic [11:0] rd_stream_len;    // beats, 1..1568 (FC act load is the max)
+    logic [31:0] rd_stream_addr;
+    logic        str_active;
+    logic [11:0] str_issue_cnt;
+    logic [11:0] str_resp_cnt;
+    logic [11:0] str_len_r;
+    logic [31:0] str_addr_next;
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -277,6 +360,9 @@ module domofon_cnn_engine (
             rd_inflight <= 1'b0;
             rd_done <= 1'b0;
             of_rd <= '0;
+            str_active <= 1'b0;
+            str_issue_cnt <= '0;
+            str_resp_cnt <= '0;
         end else begin
             rd_done <= 1'b0;
             if (req_valid && req_ready)
@@ -286,15 +372,41 @@ module domofon_cnn_engine (
                 rd_data <= resp_data;
                 rd_done <= 1'b1;
             end
-            if (!req_valid || req_ready) begin
+            // stream beat completion (rd_inflight is never set while a
+            // stream is active -- FSM guarantee (a) above)
+            if (resp_valid && str_active) begin
+                rd_data <= resp_data;
+                rd_done <= 1'b1;
+                str_resp_cnt <= str_resp_cnt + 12'd1;
+                if (str_resp_cnt + 12'd1 == str_len_r)
+                    str_active <= 1'b0;
+            end
+            if (rd_stream_start) begin
+                str_active    <= 1'b1;
+                str_len_r     <= rd_stream_len;
+                str_issue_cnt <= '0;
+                str_resp_cnt  <= '0;
+                str_addr_next <= rd_stream_addr;
+            end
+            // pipelined stream issue: next request as soon as the port
+            // frees, NOT gated on the previous response
+            if (str_active && (!req_valid || req_ready)
+                && str_issue_cnt < str_len_r) begin
+                req_valid <= 1'b1;
+                req_write <= 1'b0;
+                req_addr  <= str_addr_next;
+                str_addr_next <= str_addr_next + 32'd32;
+                str_issue_cnt <= str_issue_cnt + 12'd1;
+            end
+            if (!str_active && !rd_stream_start && (!req_valid || req_ready)) begin
                 // port free next cycle: pick next op (writes first)
                 if (!of_empty) begin
                     req_valid <= 1'b1;
                     req_write <= 1'b1;
-                    req_addr  <= of_addr[of_rd[5:0]];
-                    req_wdata <= of_data[of_rd[5:0]];
-                    req_wstrb <= of_strb[of_rd[5:0]];
-                    of_rd <= of_rd + 7'd1;
+                    req_addr  <= of_addr[of_rd[6:0]];
+                    req_wdata <= of_data[of_rd[6:0]];
+                    req_wstrb <= of_strb[of_rd[6:0]];
+                    of_rd <= of_rd + 8'd1;
                 end else if (rd_req && !rd_inflight && !rd_done) begin
                     req_valid <= 1'b1;
                     req_write <= 1'b0;
@@ -311,10 +423,10 @@ module domofon_cnn_engine (
     // sequencer FSM
     // ------------------------------------------------------------------
     typedef enum logic [4:0] {
-        S_IDLE, S_HDR, S_DESC_LO, S_DESC_HI, S_DERIVE, S_DERIVE2, S_DERIVE3,
+        S_IDLE, S_HDR, S_DESC_LO, S_DESC_HI, S_DERIVE, S_DERIVE1B, S_DERIVE1C, S_DERIVE2, S_DERIVE3,
         P_PAR_RD, P_PAR_W,
-        P_BLK, P_ACT_RD, P_ACT_W, P_GO, P_W_RD, P_W_PUSH, P_WAIT,
-        D_TILE, D_PAR_RD, D_PAR_W, D_GO, D_W_RD, D_W_PUSH,
+        P_BLK, P_ACT_STR, P_ACT_FEED, P_GO, P_W_STR, P_W_FEED, P_WAIT,
+        D_TILE, D_PAR_RD, D_PAR_W, D_GO, D_W_STR, D_W_FEED,
         D_FEED_RD, D_FEED_PUSH, D_WAIT,
         S_NEXT, S_DONE
     } state_e;
@@ -332,18 +444,28 @@ module domofon_cnn_engine (
 
     logic [31:0] cnt;            // generic loop counter
     logic [31:0] dv_ihw, dv_npx, dv_icp, dv_np;  // S_DERIVE staged products
+    logic [31:0] dv_icp_lo;       // S_DERIVE1B partial product (see below)
+    logic [31:0] dv_icp_hi;       // S_DERIVE1C partial product, pre-shifted
     // incremental PW read addressing (avoids per-block/pixel address mults
     // on the timing-critical rd_addr path)
     logic [31:0] in_cpad8;       // block stride in bytes = in_cpad << 3
     logic [31:0] blk_src_base;   // byte addr of current pixel block's row 0
     logic [31:0] pix_src_base;   // byte addr of current pixel's tile 0
     logic [31:0] act_row;        // SRAM word base for current pixel = pix*in_tiles
-    logic [31:0] dw_npix;        // d_in_h*d_in_w (dw feed pixel count)
+    // pixel counts (not byte addresses) -- narrowed from 32 to 24 bits
+    // (comfortably covers any realistic image/feature-map size, up to
+    // 16M pixels) since feed_pix+1>=dw_npix's comparison, gating
+    // feed_addr's own update in the same cycle, was a real (if small,
+    // -0.296ns) violator at full 32-bit width once the DSP-cascade
+    // pathology was eliminated (DSP_BLOCK_BALANCING_IMPLEMENTATION LE).
+    logic [23:0] dw_npix;        // d_in_h*d_in_w (dw feed pixel count)
     logic [31:0] feed_addr;      // byte addr of current dw feed pixel
-    logic [31:0] blk, n_blocks;
+    // narrowed for the same reason as feed_pix/dw_npix above -- block
+    // count, not a byte address, comfortably bounded well under 24 bits
+    logic [23:0] blk, n_blocks;
     logic [31:0] act_pix, act_tile;
     logic [31:0] woff, wbytes;
-    logic [31:0] feed_pix;
+    logic [23:0] feed_pix;
     logic [31:0] np;             // pixels in current block
     logic [127:0] par_half;
     logic         par_odd;
@@ -363,7 +485,9 @@ module domofon_cnn_engine (
             pw_par_we <= 1'b0;
             dw_par_we <= 1'b0;
             collect_reset <= 1'b0;
+            rd_stream_start <= 1'b0;
             layer <= '0;
+            dw_tile_tog <= 1'b0;
         end else begin
             done <= 1'b0;
             pw_start <= 1'b0;
@@ -372,6 +496,13 @@ module domofon_cnn_engine (
             pw_par_we <= 1'b0;
             dw_par_we <= 1'b0;
             collect_reset <= 1'b0;
+            rd_stream_start <= 1'b0;
+            // stream-fed w ports are 1-cycle pulses now (the *_STR states
+            // only launch a stream when the sink is guaranteed ready for
+            // every beat, so no held-until-ready handshake is needed) --
+            // dw_a_valid keeps its held handshake (feed path unchanged)
+            pw_w_valid <= 1'b0;
+            dw_w_valid <= 1'b0;
 
             unique case (state)
                 S_IDLE: begin
@@ -417,18 +548,45 @@ module domofon_cnn_engine (
                         state <= S_DERIVE;
                     end
                 end
-                // per-layer derived values -- split across 3 cycles so the
+                // per-layer derived values -- split across 5 cycles so the
                 // chained multiplies (FC: d_in_c*d_in_h*d_in_w; conv:
                 // d_out_h*d_out_w) don't form one ~6.6ns path. This runs once
                 // per layer (28x/inference), so the extra cycles are free.
                 S_DERIVE: begin        // stage 1: first-level products
                     dv_ihw <= d_in_h * d_in_w;      // FC inner (x d_in_c next)
                     dv_npx <= d_out_h * d_out_w;     // conv pixel count
-                    state  <= S_DERIVE2;
+                    state  <= S_DERIVE1B;
                 end
-                S_DERIVE2: begin       // stage 2: finish icp/npx (one mult)
+                S_DERIVE1B: begin      // stage 1b: FC icp low partial product
+                    // d_in_c/dv_ihw are declared 32-bit (raw blob descriptor
+                    // fields) but any realistic layer's channel/pixel counts
+                    // fit comfortably in 20 bits (up to ~1M). A single-cycle
+                    // 20x20 multiply was still too slow at 250MHz -- both in
+                    // fabric logic (DSP_BLOCK_BALANCING_IMPLEMENTATION LE,
+                    // ~6.1ns) and as a bare unregistered DSP multiply
+                    // (~3.7ns intrinsic DSP delay alone leaves no margin in
+                    // a 4ns period). Split d_in_c[19:0] into hi[9:0]/lo[9:0]
+                    // 10-bit halves and compute the two 10x20 partial
+                    // products a cycle apart instead (dv_icp = lo*dv_ihw +
+                    // (hi*dv_ihw << 10), standard base-1024 split -- exact,
+                    // not an approximation).
+                    if (d_kind == 2'd2)
+                        dv_icp_lo <= 32'(d_in_c[9:0] * dv_ihw[19:0]);
+                    state <= S_DERIVE1C;
+                end
+                S_DERIVE1C: begin      // stage 1c: FC icp high partial product
+                    // Doing the hi multiply AND the final shift+add in the
+                    // same cycle (S_DERIVE2's first version) was still
+                    // ~5.4ns -- the multiply's own DSP delay (~3.5ns) plus
+                    // the shift/add on top. Give the multiply its own cycle,
+                    // pre-shifted, so S_DERIVE2 only has a plain add left.
+                    if (d_kind == 2'd2)
+                        dv_icp_hi <= 32'(40'(d_in_c[19:10]) * 40'(dv_ihw[19:0]) << 10);
+                    state <= S_DERIVE2;
+                end
+                S_DERIVE2: begin       // stage 2: finish icp/npx
                     if (d_kind == 2'd2) begin
-                        dv_icp <= d_in_c * dv_ihw;
+                        dv_icp <= dv_icp_lo + dv_icp_hi;
                         dv_np  <= 32'd1;
                     end else begin
                         dv_icp <= ((d_in_c + 31) / 32) * 32;
@@ -442,10 +600,16 @@ module domofon_cnn_engine (
                     out_cpad <= ((d_out_c + 31) / 32) * 32;
                     oc_tiles <= (d_out_c + 15) / 16;
                     n_pix_total <= dv_np;
-                    n_blocks <= (dv_np + 7) / 8;   // pixel block = 8
+                    // EXPERIMENT (2026-07-25): pixel block 8 -> 16 (must
+                    // match pw_core's MaxPix; 32 didn't fit -- see
+                    // pw_core.sv's MaxPix comment). Weights are re-streamed
+                    // per block (P_W_RD/P_W_PUSH below), so block size
+                    // directly divides total weight DDR traffic:
+                    // ~76MB/inference at 8, half that at 16.
+                    n_blocks <= 24'((dv_np + 15) / 16);   // pixel block = 16
                     cur_src_base <= buf_base(d_src);
                     cur_dst_base <= buf_base(d_dst);
-                    in_cpad8 <= dv_icp << 3;              // block byte stride
+                    in_cpad8 <= dv_icp << 4;              // block byte stride (16 pix)
                     blk_src_base <= buf_base(d_src);      // first block at row 0
                     cnt <= '0;
                     par_odd <= 1'b0;
@@ -453,8 +617,9 @@ module domofon_cnn_engine (
                         dw_in_w <= 8'(d_in_w);
                         dw_in_h <= 8'(d_in_h);
                         dw_stride2 <= (d_stride == 32'd2);
-                        dw_npix <= dv_ihw;        // d_in_h*d_in_w, precomputed
+                        dw_npix <= 24'(dv_ihw);   // d_in_h*d_in_w, precomputed
                         cur_tile <= '0;
+                        dw_tile_tog <= ~dw_tile_tog;
                         state <= D_TILE;
                     end else begin
                         pw_in_tiles  <= 12'(dv_icp / 32);
@@ -495,44 +660,44 @@ module domofon_cnn_engine (
                     end
                 end
                 P_BLK: begin
-                    np <= (blk == n_blocks - 1 && (n_pix_total % 8) != 0)
-                          ? (n_pix_total % 8) : 8;
-                    blk_base_pix <= blk * 8;              // blk<<3, shift
+                    np <= (blk == n_blocks - 1 && (n_pix_total % 16) != 0)
+                          ? (n_pix_total % 16) : 16;
+                    blk_base_pix <= blk * 16;             // blk<<4, shift
                     act_pix <= '0;
                     act_tile <= '0;
                     act_row <= '0;
                     pix_src_base <= blk_src_base;         // incremental, no mult
-                    state <= P_ACT_RD;
-                    rd_addr <= blk_src_base;
-                    rd_req <= 1'b1;
+                    state <= P_ACT_STR;
                 end
-                P_ACT_RD: begin
-                    if (rd_done) begin
-                        rd_req <= 1'b0;
-                        state <= P_ACT_W;
+                // one pixel's activation run (in_tiles consecutive beats)
+                // per stream; of_empty gate lets prior drains' writes
+                // finish between streams (write-priority discipline)
+                P_ACT_STR: begin
+                    if (of_empty && !str_active && !rd_stream_start) begin
+                        rd_stream_start <= 1'b1;
+                        rd_stream_addr  <= pix_src_base;
+                        rd_stream_len   <= 12'(in_tiles);
+                        act_tile <= '0;
+                        state <= P_ACT_FEED;
                     end
                 end
-                P_ACT_W: begin
-                    pw_act_we <= 1'b1;
-                    pw_act_waddr <= 11'(act_row + act_tile);   // incremental
-                    pw_act_wdata <= rd_data;
-                    if (act_tile + 1 >= in_tiles) begin
-                        act_tile <= '0;
-                        if (act_pix + 1 >= np) begin
-                            state <= P_GO;
+                P_ACT_FEED: begin
+                    if (rd_done) begin
+                        pw_act_we <= 1'b1;
+                        pw_act_waddr <= 11'(act_row + act_tile);   // incremental
+                        pw_act_wdata <= rd_data;
+                        if (act_tile + 1 >= in_tiles) begin
+                            if (act_pix + 1 >= np) begin
+                                state <= P_GO;
+                            end else begin
+                                act_pix <= act_pix + 32'd1;
+                                act_row <= act_row + in_tiles;         // += stride
+                                pix_src_base <= pix_src_base + in_cpad; // += stride
+                                state <= P_ACT_STR;
+                            end
                         end else begin
-                            act_pix <= act_pix + 32'd1;
-                            act_row <= act_row + in_tiles;         // += stride
-                            pix_src_base <= pix_src_base + in_cpad; // += stride
-                            rd_addr <= pix_src_base + in_cpad;
-                            rd_req <= 1'b1;
-                            state <= P_ACT_RD;
+                            act_tile <= act_tile + 32'd1;
                         end
-                    end else begin
-                        act_tile <= act_tile + 32'd1;
-                        rd_addr <= rd_addr + 32'd32;
-                        rd_req <= 1'b1;
-                        state <= P_ACT_RD;
                     end
                 end
                 P_GO: begin
@@ -542,37 +707,48 @@ module domofon_cnn_engine (
                     // oc_tiles*in_tiles*512 from the REGISTERED tile counts
                     // (not the dv_icp mult output) so it isn't a mult->mult chain
                     wbytes <= (oc_tiles * in_tiles) << 9;
-                    rd_addr <= cfg_blob_base + d_waddr;
-                    rd_req <= 1'b1;
-                    state <= P_W_RD;
+                    state <= P_W_STR;
                 end
-                P_W_RD: begin
-                    if (rd_done) begin
-                        rd_req <= 1'b0;
-                        pw_w_data <= rd_data;
-                        pw_w_valid <= 1'b1;
-                        state <= P_W_PUSH;
+                // one 16-beat weight tile per stream, launched only when
+                // the wbuf load slot is free (pw_w_ready is a level, high
+                // through the whole 16-beat fill -- every beat lands).
+                // !pw_w_valid: the previous stream's LAST beat is still in
+                // flight for one cycle after P_W_FEED exits; sampling
+                // w_ready in that cycle reads the pre-flip slot state
+                // (15/16 filled looks "free") and can launch into a
+                // both-slots-full buffer, silently dropping beats -- caught
+                // by the synthetic TB's drop counters, drops at exactly
+                // slot-multiple counts (32/48/64).
+                P_W_STR: begin
+                    if (pw_w_ready && !pw_w_valid && of_empty && !str_active && !rd_stream_start) begin
+                        rd_stream_start <= 1'b1;
+                        rd_stream_addr  <= cfg_blob_base + d_waddr + woff;
+                        rd_stream_len   <= 12'd16;
+                        cnt <= '0;
+                        state <= P_W_FEED;
                     end
                 end
-                P_W_PUSH: begin
-                    if (pw_w_valid && pw_w_ready) begin
-                        pw_w_valid <= 1'b0;
-                        if (woff + 32 >= wbytes) begin
-                            state <= P_WAIT;
-                        end else begin
-                            woff <= woff + 32'd32;
-                            rd_addr <= rd_addr + 32'd32;
-                            rd_req <= 1'b1;
-                            state <= P_W_RD;
+                P_W_FEED: begin
+                    if (rd_done) begin
+                        pw_w_data  <= rd_data;
+                        pw_w_valid <= 1'b1;   // 1-cycle pulse per beat
+                        cnt <= cnt + 32'd1;
+                        if (cnt + 32'd1 >= 32'd16) begin
+                            if (woff + 512 >= wbytes) begin
+                                state <= P_WAIT;
+                            end else begin
+                                woff <= woff + 32'd512;
+                                state <= P_W_STR;
+                            end
                         end
                     end
                 end
                 P_WAIT: begin
                     if (pw_done) begin
-                        if (blk + 1 >= n_blocks) begin
+                        if (blk + 24'd1 >= n_blocks) begin
                             state <= S_NEXT;
                         end else begin
-                            blk <= blk + 32'd1;
+                            blk <= blk + 24'd1;
                             blk_src_base <= blk_src_base + in_cpad8; // += stride
                             state <= P_BLK;
                         end
@@ -615,32 +791,33 @@ module domofon_cnn_engine (
                 D_GO: begin
                     dw_start <= 1'b1;
                     cnt <= '0;
-                    rd_addr <= cfg_blob_base + d_waddr + cur_tile * 32 * 16;
-                    rd_req <= 1'b1;
-                    state <= D_W_RD;
+                    state <= D_W_STR;
                 end
-                D_W_RD: begin
-                    if (rd_done) begin
-                        rd_req <= 1'b0;
-                        dw_w_data <= rd_data;
-                        dw_w_valid <= 1'b1;
-                        state <= D_W_PUSH;
+                // DW weight tile: one 16-beat stream; dw_w_ready is a
+                // level, high through the whole S_WEIGHTS fill -- wait for
+                // it (dw_start pulsed one cycle ago, the core needs a
+                // cycle to enter S_WEIGHTS) then every beat lands
+                // !dw_w_valid: same in-flight-final-beat race as P_W_STR
+                D_W_STR: begin
+                    if (dw_w_ready && !dw_w_valid && of_empty && !str_active && !rd_stream_start) begin
+                        rd_stream_start <= 1'b1;
+                        rd_stream_addr  <= cfg_blob_base + d_waddr + cur_tile * 32 * 16;
+                        rd_stream_len   <= 12'd16;
+                        cnt <= '0;
+                        state <= D_W_FEED;
                     end
                 end
-                D_W_PUSH: begin
-                    if (dw_w_valid && dw_w_ready) begin
-                        dw_w_valid <= 1'b0;
-                        if (cnt + 1 >= 16) begin
+                D_W_FEED: begin
+                    if (rd_done) begin
+                        dw_w_data  <= rd_data;
+                        dw_w_valid <= 1'b1;   // 1-cycle pulse per beat
+                        cnt <= cnt + 32'd1;
+                        if (cnt + 32'd1 >= 32'd16) begin
                             feed_pix <= '0;
                             feed_addr <= cur_src_base + cur_tile * 32; // cur_tile<<5
                             rd_addr <= cur_src_base + cur_tile * 32;
                             rd_req <= 1'b1;
                             state <= D_FEED_RD;
-                        end else begin
-                            cnt <= cnt + 32'd1;
-                            rd_addr <= rd_addr + 32'd32;
-                            rd_req <= 1'b1;
-                            state <= D_W_RD;
                         end
                     end
                 end
@@ -655,10 +832,10 @@ module domofon_cnn_engine (
                 D_FEED_PUSH: begin
                     if (dw_a_valid && dw_a_ready) begin
                         dw_a_valid <= 1'b0;
-                        if (feed_pix + 1 >= dw_npix) begin
+                        if (feed_pix + 24'd1 >= dw_npix) begin
                             state <= D_WAIT;
                         end else begin
-                            feed_pix <= feed_pix + 32'd1;
+                            feed_pix <= feed_pix + 24'd1;
                             feed_addr <= feed_addr + in_cpad;   // += stride
                             rd_addr <= feed_addr + in_cpad;
                             rd_req <= 1'b1;
@@ -672,6 +849,7 @@ module domofon_cnn_engine (
                             state <= S_NEXT;
                         end else begin
                             cur_tile <= cur_tile + 32'd1;
+                            dw_tile_tog <= ~dw_tile_tog;
                             state <= D_TILE;
                         end
                     end

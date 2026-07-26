@@ -183,17 +183,20 @@ module domofon_cnn_dw_core #(
     logic [1:0] g_cnt, gr_cnt;   // gr_cnt is the kernel row within group g_cnt
     logic       lane_valid;
     logic       lane_first;
+    logic       lane_last;
     logic [2:0] lane_oob [8];
     logic signed [7:0] lane_a0 [8], lane_a1 [8], lane_a2 [8];
     logic signed [7:0] lane_w0 [8], lane_w1 [8], lane_w2 [8];
     logic signed [31:0] lane_acc [8];
     logic [7:0] lane_acc_valid;
+    logic [7:0] lane_acc_final;
 
     // group-sliced activation bytes, registered once per (g_cnt,gr_cnt)
     // issue rather than combined combinationally with the lane's multiply
     always_ff @(posedge clk) begin
         lane_valid <= (state == S_COMPUTE);
         lane_first <= (state == S_COMPUTE) && (gr_cnt == 2'd0);
+        lane_last  <= (state == S_COMPUTE) && (gr_cnt == 2'd2);
         for (int l = 0; l < 8; l++) begin
             automatic int unsigned ch = {g_cnt, l[2:0]}; // 0..31
             lane_a0[l] <= signed'(row_word[gr_cnt][0][ch*8 +: 8]);
@@ -211,44 +214,64 @@ module domofon_cnn_dw_core #(
         for (gl = 0; gl < 8; gl++) begin : g_lane
             domofon_cnn_dw_mac_lane u_lane (
                 .clk(clk),
-                .valid(lane_valid), .pixel_first(lane_first), .oob(lane_oob[gl]),
+                .valid(lane_valid), .pixel_first(lane_first), .row_last(lane_last),
+                .oob(lane_oob[gl]),
                 .a0(lane_a0[gl]), .a1(lane_a1[gl]), .a2(lane_a2[gl]),
                 .w0(lane_w0[gl]), .w1(lane_w1[gl]), .w2(lane_w2[gl]),
-                .acc(lane_acc[gl]), .acc_valid(lane_acc_valid[gl])
+                .acc(lane_acc[gl]), .acc_valid(lane_acc_valid[gl]),
+                .acc_final(lane_acc_final[gl])
             );
         end
     endgenerate
 
-    // each lane's acc_valid pulses 4 cycles after its own valid issue
-    // (matching domofon_cnn_dw_mac_lane's pipeline depth); track which
-    // group g just completed so the drain step knows where to read from
-    logic [1:0] g_done_d [4];
-    logic       lane_done_valid;
+    // acc_final (see domofon_cnn_dw_mac_lane) pulses exactly when acc_valid
+    // does AND the row that produced it was gr_cnt==2 -- threaded through
+    // the SAME v1/v2/v3 pipeline stages as acc_valid itself, inside the
+    // lane, so it is structurally guaranteed to align (an EARLIER version
+    // of this fix tried to replicate that timing externally with a
+    // manually-sized delay chain off lane_valid/gr_cnt; that is exactly the
+    // kind of off-by-one this replaces -- see git history). Without
+    // something equivalent to this (the bug found via real-SFace
+    // hardware/sim testing: dw_core's own testbench and the
+    // addressing-only synthetic testbench both used trivial cases that
+    // never exposed it), acc32 ends up with whichever of the three
+    // per-row partial-or-final sums happens to land last, which for a
+    // real (non-identity) 3-row kernel is not necessarily the true
+    // gr_cnt==2 final one -- silently dropping part of the kernel's
+    // accumulation from every depthwise convolution.
+    //
+    // g_done_d: track which group g_cnt was in effect when THIS lane's
+    // acc_final issue happened, so the capture below indexes acc32
+    // correctly. Total latency from g_cnt/gr_cnt being read to
+    // acc_valid/acc_final pulsing is 5 cycles (1 for lane_valid/lane_last's
+    // own registration + 4 for the lane's v1/v2/v3/acc_valid stages), so
+    // this needs 5 pipeline stages (index 0..4), not 4 -- an earlier
+    // version of this array was sized 4 and was one cycle short.
+    logic [1:0] g_done_d [5];
     always_ff @(posedge clk) begin
         g_done_d[0] <= g_cnt;
-        for (int i = 1; i < 4; i++) g_done_d[i] <= g_done_d[i-1];
-        lane_done_valid <= lane_valid && (gr_cnt == 2'd2); // last row of the group
+        for (int i = 1; i < 5; i++) g_done_d[i] <= g_done_d[i-1];
     end
 
     // acc[] snapshot per group: since each physical lane's acc is reused
     // (time-multiplexed) across groups, capture the finished group's 8
     // values into a 32-wide array before the lanes move on to the next
-    // group and overwrite them. Capture directly on each lane's own
-    // acc_valid (4 cycles after lane_done_valid, matching the lane's own
-    // pipeline depth).
+    // group and overwrite them.
     logic signed [31:0] acc32 [32];
     always_ff @(posedge clk) begin
         for (int l = 0; l < 8; l++)
-            if (lane_acc_valid[l])
-                acc32[{g_done_d[3], l[2:0]}] <= lane_acc[l];
+            if (lane_acc_final[l])
+                acc32[{g_done_d[4], l[2:0]}] <= lane_acc[l];
     end
 
     // ------------------------------------------------------------------
-    // shared requant: one unit, drained one lane per cycle -- same shape
-    // as v1, with v1's already-fixed acc-select pipeline stage (this
-    // session's fix, see cnn_v1_timing_retro.md) carried forward as the
-    // baseline instead of re-introducing the single-cycle select-then-add
-    // bug.
+    // shared requant drain. EXPERIMENT (2026-07-25): parallelized 1 -> 4
+    // lanes/cycle (dl steps 0,4,...,28; 4 requant units; unit 0's
+    // out_valid is the group marker). Same register-the-indexed-read
+    // discipline per unit as the single-unit version (v1's acc-select fix
+    // carried forward); the per-unit read muxes get SHALLOWER: each
+    // unit's index is {dl[4:2], j} with j a per-unit constant -- an 8:1
+    // group select instead of the old 32:1 full-lane select.
     // ------------------------------------------------------------------
     logic [5:0]  dl;
     wire         rq_issue = (state == S_DRAIN);
@@ -261,17 +284,19 @@ module domofon_cnn_dw_core #(
     // never updated when v2's requant grew to 7 stages; caught via
     // DRAIN_ISSUE/RQ_OV tracing showing lane_d[4] running 3 dl's ahead of
     // the result it was tagging).
-    logic [4:0]  lane_d [8];
-    logic [96:0] rq_par_d;
-    logic signed [31:0] rq_mac_d;
-    logic        rq_ov;
-    logic signed [7:0]  rq_oq;
+    logic [4:0]  lane_d [8];         // BASE lane of the group (0,4,...,28)
+    logic [96:0] rq_par_d [4];
+    logic signed [31:0] rq_mac_d [4];
+    logic [3:0]  rq_ov;
+    logic signed [7:0]  rq_oq [4];
     logic [7:0] dx_d [8], dy_d [8];
     always_ff @(posedge clk) begin
         rq_issue_d <= rq_issue;
         lane_d[0]  <= dl[4:0];
-        rq_par_d   <= par_mem[dl[4:0]];
-        rq_mac_d   <= acc32[dl[4:0]];
+        for (int j = 0; j < 4; j++) begin
+            rq_par_d[j] <= par_mem[{dl[4:2], 2'(j)}];
+            rq_mac_d[j] <= acc32[{dl[4:2], 2'(j)}];
+        end
         dx_d[0]    <= cx;
         dy_d[0]    <= cy;
         for (int i = 1; i < 8; i++) begin
@@ -280,25 +305,33 @@ module domofon_cnn_dw_core #(
             dy_d[i]   <= dy_d[i-1];
         end
     end
-    domofon_cnn_requant u_rq (
-        .clk(clk), .in_valid(rq_issue_d), .mac_sum(rq_mac_d),
-        .bias(rq_par_d[96:65]), .m_pos(rq_par_d[64:49]), .m_neg(rq_par_d[48:32]),
-        .sh_pos(rq_par_d[31:26]), .sh_neg(rq_par_d[25:20]),
-        .out_valid(rq_ov), .out_q(rq_oq)
-    );
+    generate
+        for (genvar rq = 0; rq < 4; rq++) begin : g_rq
+            domofon_cnn_requant u_rq (
+                .clk(clk), .in_valid(rq_issue_d), .mac_sum(rq_mac_d[rq]),
+                .bias(rq_par_d[rq][96:65]), .m_pos(rq_par_d[rq][64:49]),
+                .m_neg(rq_par_d[rq][48:32]), .sh_pos(rq_par_d[rq][31:26]),
+                .sh_neg(rq_par_d[rq][25:20]),
+                .out_valid(rq_ov[rq]), .out_q(rq_oq[rq])
+            );
+        end
+    endgenerate
 
     logic [255:0] out_asm;
     always_ff @(posedge clk) begin
-        if (rq_ov) out_asm[lane_d[7]*8 +: 8] <= rq_oq;
+        if (rq_ov[0])
+            for (int j = 0; j < 4; j++)
+                out_asm[(lane_d[7] + 5'(j))*8 +: 8] <= rq_oq[j];
     end
 
     // needs to count up to the full dl->rq_ov latency (8, see lane_d above)
     // in-flight requests -- 3 bits (max 7) would silently wrap at exactly
-    // that steady-state count.
+    // that steady-state count. Counts GROUPS (one issue pulse covers 4
+    // lanes), matching the group-marker rq_ov[0].
     logic [3:0] rq_inflight;
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) rq_inflight <= '0;
-        else unique case ({rq_issue_d, rq_ov})
+        else unique case ({rq_issue_d, rq_ov[0]})
             2'b10: rq_inflight <= rq_inflight + 4'd1;
             2'b01: rq_inflight <= rq_inflight - 4'd1;
             default: ;
@@ -309,9 +342,9 @@ module domofon_cnn_dw_core #(
         if (!rst_n) out_valid <= 1'b0;
         else begin
             out_valid <= 1'b0;
-            if (rq_ov && lane_d[7] == 5'd31) begin
+            if (rq_ov[0] && lane_d[7] == 5'd28) begin
                 out_valid <= 1'b1;
-                out_data  <= {rq_oq, out_asm[247:0]};
+                out_data  <= {rq_oq[3], rq_oq[2], rq_oq[1], rq_oq[0], out_asm[223:0]};
                 out_x     <= dx_d[7];
                 out_y     <= dy_d[7];
             end
@@ -452,7 +485,7 @@ module domofon_cnn_dw_core #(
                     end
                 end
                 S_DRAIN: begin
-                    if (dl == 6'd31) begin
+                    if (dl == 6'd28) begin
                         dl <= '0;
                         if (cx == out_w - 8'd1) begin
                             cx <= '0;
@@ -468,7 +501,7 @@ module domofon_cnn_dw_core #(
                             state <= S_ADDR_SETUP;
                         end
                     end else begin
-                        dl <= dl + 6'd1;
+                        dl <= dl + 6'd4;
                     end
                 end
                 S_DONE: begin

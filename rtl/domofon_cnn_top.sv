@@ -15,12 +15,37 @@
 // The engine and the trickle loader share the adapter's request port; the
 // loader owns it whenever the engine is idle (software never trickles
 // during a run).
+//
+// CNN v2: the engine now runs on its own clk_cnn (190MHz, a dedicated PLL
+// -- see GHRD/scripts/create_cnn_pll.tcl), decoupled from clk_axi (310MHz,
+// what the LPDDR4B s0_axi4 mux actually needs). Sharing clk_axi directly,
+// the engine landed at ~297-306MHz natively -- short of 310MHz. Moving it
+// to its own clock was a fresh timing-closure problem in its own right (new
+// PLL/clock tree/CDC bridge changed the fitter's placement for u_cnn_top's
+// internals), not a discount inherited from that number: after a DSP-cascade
+// scope fix and two per-layer setup multiplies needing their own pipeline
+// stages (S_DERIVE1B/S_DERIVE1C in domofon_cnn_engine.sv), clk_cnn's real
+// achievable Fmax landed at ~213MHz (an Agilex 5 DSP block's own ~3.6ns
+// intrinsic combinational-multiply delay, roughly fixed regardless of
+// operand width, is the limit here -- going further would need pipelining
+// through the DSP's own internal registers). 190MHz gives real margin below
+// that. This needs two CDC layers beyond the existing clk_100<->clk_axi
+// conduit crossing:
+//   1. the engine's memory request/response port: domofon_cnn_mem_cdc.sv
+//      (built and verified in isolation earlier; not wired in until now).
+//   2. control signals crossing clk_axi<->clk_cnn in both directions
+//      (start into the engine; busy/done/layer back out) -- same
+//      toggle+2FF-edge-detect / plain-2FF-level discipline already used
+//      for the clk_100 conduit in this same file.
 
 `default_nettype none
 
 module domofon_cnn_top (
     input  wire         clk_axi,          // LPDDR4B s0_axi4 clock
     input  wire         rst_n,            // cal_ready-derived, axi domain
+
+    input  wire         clk_cnn,          // CNN engine's own clock (190MHz)
+    input  wire         rst_cnn_n,        // cnn_pll locked-derived, cnn domain
 
     // conduit from accel_mm (clk_100 domain)
     input  wire         cnn_start_seq,
@@ -82,7 +107,33 @@ module domofon_cnn_top (
 );
 
     // ------------------------------------------------------------------
-    // CDC: 2FF + edge detect on the toggle-sequence bits
+    // rst_cnn_n reset synchronizer
+    // ------------------------------------------------------------------
+    // rst_cnn_n arrives from golden_top.v as a raw combinational AND of
+    // cnn_pll_locked (a register inside the PLL primitive itself, clocked by
+    // the internal reference clock) and system_reset_n -- fine for
+    // asynchronous assertion, but Qsys-generated reset conduits always
+    // synchronize their reset INPUT internally before fanning it out, and
+    // this raw RTL module didn't. Feeding the unsynchronized signal directly
+    // into a wide fanout (every register in this module, plus everything
+    // downstream in u_engine/u_mem_cdc) gave Quartus a genuine gate-level
+    // path from the PLL's own internal lock-detection logic straight into
+    // user registers' clock-enable inputs -- not a bogus/false path, a real
+    // one, and it doesn't meet setup (first full build after adding this
+    // reset showed 15752 failing endpoints, all through this exact
+    // connection). Standard fix: async-assert / sync-deassert through 3
+    // flops in the clk_cnn domain, same idiom used throughout this file for
+    // every other CDC crossing, before using it as this module's actual
+    // internal reset.
+    logic [2:0] rst_cnn_n_meta;
+    always_ff @(posedge clk_cnn or negedge rst_cnn_n) begin
+        if (!rst_cnn_n) rst_cnn_n_meta <= 3'b000;
+        else            rst_cnn_n_meta <= {rst_cnn_n_meta[1:0], 1'b1};
+    end
+    wire rst_cnn_n_sync = rst_cnn_n_meta[2];
+
+    // ------------------------------------------------------------------
+    // CDC: 2FF + edge detect on the toggle-sequence bits (clk_100 -> clk_axi)
     // ------------------------------------------------------------------
     logic [2:0] start_sync, wseq_sync, rseq_sync, flush_sync;
     always_ff @(posedge clk_axi or negedge rst_n) begin
@@ -98,21 +149,130 @@ module domofon_cnn_top (
             flush_sync <= {flush_sync[1:0], cnn_mem_flush_seq};
         end
     end
-    wire start_edge = start_sync[2] ^ start_sync[1];
+    wire start_edge = start_sync[2] ^ start_sync[1];   // 1-cycle pulse, clk_axi domain
     wire wseq_edge  = wseq_sync[2]  ^ wseq_sync[1];
     wire rseq_edge  = rseq_sync[2]  ^ rseq_sync[1];
     wire flush_edge = flush_sync[2] ^ flush_sync[1];
 
     // ------------------------------------------------------------------
-    // engine + adapter
+    // NEW: start, clk_axi -> clk_cnn (toggle + 2FF + edge, same idiom)
+    // ------------------------------------------------------------------
+    logic start_toggle_axi;
+    always_ff @(posedge clk_axi or negedge rst_n) begin
+        if (!rst_n) start_toggle_axi <= 1'b0;
+        else if (start_edge) start_toggle_axi <= ~start_toggle_axi;
+    end
+    logic [2:0] start_toggle_cnn_sync;
+    always_ff @(posedge clk_cnn or negedge rst_cnn_n_sync) begin
+        if (!rst_cnn_n_sync) start_toggle_cnn_sync <= 3'b000;
+        else                 start_toggle_cnn_sync <= {start_toggle_cnn_sync[1:0], start_toggle_axi};
+    end
+    wire eng_start_cnn = start_toggle_cnn_sync[2] ^ start_toggle_cnn_sync[1];
+
+    // ------------------------------------------------------------------
+    // engine (clk_cnn domain)
+    // ------------------------------------------------------------------
+    logic         eng_req_valid_cnn, eng_req_write_cnn;
+    logic [31:0]  eng_req_addr_cnn;
+    logic [255:0] eng_req_wdata_cnn;
+    logic [31:0]  eng_req_wstrb_cnn;
+    logic         eng_req_seq_hint_cnn;
+    logic         eng_req_ready_cnn;
+    logic         eng_resp_valid_cnn;
+    logic [255:0] eng_resp_data_cnn;
+    logic         eng_mem_wr_idle_cnn;
+    logic         eng_busy_cnn, eng_done_pulse_cnn;
+    logic [5:0]   eng_layer_cnn;
+
+    domofon_cnn_engine u_engine (
+        .clk(clk_cnn), .rst_n(rst_cnn_n_sync),
+        .cfg_blob_base(cnn_blob_base),
+        .cfg_bufa(cnn_bufa), .cfg_bufb(cnn_bufb),
+        .cfg_bufin(cnn_bufin), .cfg_bufout(cnn_bufout),
+        .start(eng_start_cnn), .busy(eng_busy_cnn), .done(eng_done_pulse_cnn),
+        .status_layer(eng_layer_cnn),
+        .req_valid(eng_req_valid_cnn), .req_ready(eng_req_ready_cnn),
+        .req_write(eng_req_write_cnn), .req_addr(eng_req_addr_cnn),
+        .req_wdata(eng_req_wdata_cnn), .req_wstrb(eng_req_wstrb_cnn),
+        .req_seq_hint(eng_req_seq_hint_cnn),
+        .resp_valid(eng_resp_valid_cnn), .resp_data(eng_resp_data_cnn),
+        .mem_wr_idle(eng_mem_wr_idle_cnn)
+    );
+
+    // ------------------------------------------------------------------
+    // NEW: busy, clk_cnn -> clk_axi (plain level, 2FF sync -- glitch-free
+    // source, only needed for the sel_engine arbitration mux below and the
+    // cnn_busy status output)
+    // ------------------------------------------------------------------
+    logic [1:0] eng_busy_axi_sync;
+    always_ff @(posedge clk_axi or negedge rst_n) begin
+        if (!rst_n) eng_busy_axi_sync <= 2'b00;
+        else        eng_busy_axi_sync <= {eng_busy_axi_sync[0], eng_busy_cnn};
+    end
+    wire eng_busy = eng_busy_axi_sync[1];
+
+    // NEW: done, clk_cnn -> clk_axi (toggle + 2FF + edge -- reconstructs
+    // the single-cycle done pulse across the domain crossing)
+    logic eng_done_toggle_cnn;
+    always_ff @(posedge clk_cnn or negedge rst_cnn_n_sync) begin
+        if (!rst_cnn_n_sync) eng_done_toggle_cnn <= 1'b0;
+        else if (eng_done_pulse_cnn) eng_done_toggle_cnn <= ~eng_done_toggle_cnn;
+    end
+    logic [2:0] eng_done_toggle_axi_sync;
+    always_ff @(posedge clk_axi or negedge rst_n) begin
+        if (!rst_n) eng_done_toggle_axi_sync <= 3'b000;
+        else        eng_done_toggle_axi_sync <= {eng_done_toggle_axi_sync[1:0], eng_done_toggle_cnn};
+    end
+    wire eng_done_pulse = eng_done_toggle_axi_sync[2] ^ eng_done_toggle_axi_sync[1];
+
+    // NEW: layer, clk_cnn -> clk_axi (quasi-static bus, changes only once
+    // per layer -- plain 2FF sync, same "quasi-static by contract"
+    // discipline already applied to the clk_100 conduit's own buses;
+    // status/diagnostic only, never used for control-flow correctness)
+    logic [5:0] eng_layer_axi_sync0, eng_layer_axi_sync1;
+    always_ff @(posedge clk_axi or negedge rst_n) begin
+        if (!rst_n) begin
+            eng_layer_axi_sync0 <= '0;
+            eng_layer_axi_sync1 <= '0;
+        end else begin
+            eng_layer_axi_sync0 <= eng_layer_cnn;
+            eng_layer_axi_sync1 <= eng_layer_axi_sync0;
+        end
+    end
+    assign cnn_layer = eng_layer_axi_sync1;
+
+    // ------------------------------------------------------------------
+    // CDC bridge for the engine's memory request/response port
+    // (domofon_cnn_mem_cdc.sv -- verified in isolation, wired in here)
     // ------------------------------------------------------------------
     logic         eng_req_valid, eng_req_write;
     logic [31:0]  eng_req_addr;
     logic [255:0] eng_req_wdata;
     logic [31:0]  eng_req_wstrb;
     logic         eng_req_seq_hint;
-    logic         eng_busy, eng_done_pulse;
 
+    domofon_cnn_mem_cdc u_mem_cdc (
+        .clk_cnn(clk_cnn), .rst_cnn_n(rst_cnn_n_sync),
+        .eng_req_valid(eng_req_valid_cnn), .eng_req_ready(eng_req_ready_cnn),
+        .eng_req_write(eng_req_write_cnn), .eng_req_addr(eng_req_addr_cnn),
+        .eng_req_wdata(eng_req_wdata_cnn), .eng_req_wstrb(eng_req_wstrb_cnn),
+        .eng_req_seq_hint(eng_req_seq_hint_cnn),
+        .eng_resp_valid(eng_resp_valid_cnn), .eng_resp_data(eng_resp_data_cnn),
+        .eng_mem_wr_idle(eng_mem_wr_idle_cnn),
+
+        .clk_axi(clk_axi), .rst_axi_n(rst_n),
+        .axi_req_valid(eng_req_valid), .axi_req_ready(sel_engine ? port_ready : 1'b0),
+        .axi_req_write(eng_req_write), .axi_req_addr(eng_req_addr),
+        .axi_req_wdata(eng_req_wdata), .axi_req_wstrb(eng_req_wstrb),
+        .axi_req_seq_hint(eng_req_seq_hint),
+        .axi_resp_valid(sel_engine ? port_resp_valid : 1'b0),
+        .axi_resp_data(port_resp_data),
+        .axi_wr_idle(port_wr_idle)
+    );
+
+    // ------------------------------------------------------------------
+    // adapter (clk_axi domain, unchanged)
+    // ------------------------------------------------------------------
     logic         ld_req_valid, ld_req_write;
     logic [31:0]  ld_req_addr;
     logic [255:0] ld_req_wdata;
@@ -160,22 +320,6 @@ module domofon_cnn_top (
         .m_axi_rlast(m_axi_rlast), .m_axi_rvalid(m_axi_rvalid)
     );
 
-    domofon_cnn_engine u_engine (
-        .clk(clk_axi), .rst_n(rst_n),
-        .cfg_blob_base(cnn_blob_base),
-        .cfg_bufa(cnn_bufa), .cfg_bufb(cnn_bufb),
-        .cfg_bufin(cnn_bufin), .cfg_bufout(cnn_bufout),
-        .start(start_edge), .busy(eng_busy), .done(eng_done_pulse),
-        .status_layer(cnn_layer),
-        .req_valid(eng_req_valid), .req_ready(sel_engine ? port_ready : 1'b0),
-        .req_write(eng_req_write), .req_addr(eng_req_addr),
-        .req_wdata(eng_req_wdata), .req_wstrb(eng_req_wstrb),
-        .req_seq_hint(eng_req_seq_hint),
-        .resp_valid(sel_engine ? port_resp_valid : 1'b0),
-        .resp_data(port_resp_data),
-        .mem_wr_idle(port_wr_idle)
-    );
-
     assign cnn_busy = eng_busy;
     always_ff @(posedge clk_axi or negedge rst_n) begin
         if (!rst_n)              cnn_done <= 1'b0;
@@ -185,6 +329,7 @@ module domofon_cnn_top (
 
     // ------------------------------------------------------------------
     // trickle loader: stages 8x32b words into one 32B strobed write
+    // (clk_axi domain, unchanged)
     // ------------------------------------------------------------------
     logic [255:0] stage_data;
     logic [31:0]  stage_strb;

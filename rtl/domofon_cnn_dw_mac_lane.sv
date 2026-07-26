@@ -44,24 +44,32 @@ module domofon_cnn_dw_mac_lane (
 
     input  wire         valid,        // this cycle presents a valid tap row
     input  wire         pixel_first,  // this row starts a new pixel's accumulation
+    input  wire         row_last,     // this row completes a pixel's accumulation
     input  wire  [2:0]  oob,          // per-tap: oob[0]=a0, oob[1]=a1, oob[2]=a2
 
     input  wire signed [7:0] a0, a1, a2,   // 3 activations (one kernel row)
     input  wire signed [7:0] w0, w1, w2,   // 3 tap weights (same row)
 
     output logic signed [31:0] acc,
-    output logic                acc_valid   // pulses the cycle acc holds this row's result
+    output logic                acc_valid,  // pulses the cycle acc holds this row's result
+    output logic                acc_final   // acc_valid AND this was the row_last issue --
+                                             // threaded through the same pipeline stages as
+                                             // acc_valid itself so it is structurally aligned
+                                             // (a caller-side delay chain trying to replicate
+                                             // this timing externally is exactly the bug this
+                                             // avoids -- see domofon_cnn_dw_core.sv history)
 );
 
     // Stage 1: register inputs, form the 3 products (DSP-packable: clean
     // register -> multiply -> register, no mux on the multiplier's input)
-    logic         v1, first_1;
+    logic         v1, first_1, last_1;
     logic  [2:0]  oob_1;
     logic signed [15:0] p0_1, p1_1, p2_1;
     always_ff @(posedge clk) begin
         v1     <= valid;
         oob_1  <= oob;
         first_1<= pixel_first;
+        last_1 <= row_last;
         p0_1   <= a0 * w0;
         p1_1   <= a1 * w1;
         p2_1   <= a2 * w2;
@@ -72,28 +80,31 @@ module domofon_cnn_dw_mac_lane (
     // carry p2 forward (splitting the 3-input reduction into two
     // registered stages, matching PW's pair-sum/tree pattern rather than
     // a single-cycle 3-input add)
-    logic         v2, first_2;
+    logic         v2, first_2, last_2;
     logic signed [16:0] pair_2;
     logic signed [15:0] p2_2;
     always_ff @(posedge clk) begin
         v2      <= v1;
         first_2 <= first_1;
+        last_2  <= last_1;
         pair_2  <= 17'(oob_1[0] ? 16'sd0 : p0_1) + 17'(oob_1[1] ? 16'sd0 : p1_1);
         p2_2    <= oob_1[2] ? 16'sd0 : p2_1;
     end
 
     // Stage 3: final sum
-    logic         v3, first_3;
+    logic         v3, first_3, last_3;
     logic signed [31:0] sum_3;
     always_ff @(posedge clk) begin
         v3      <= v2;
         first_3 <= first_2;
+        last_3  <= last_2;
         sum_3   <= 32'(pair_2) + 32'(p2_2);
     end
 
     // Stage 4: accumulate (overwrite on pixel_first, add otherwise)
     always_ff @(posedge clk) begin
         acc_valid <= v3;
+        acc_final <= v3 && last_3;
         if (v3) begin
             if (first_3) acc <= sum_3;
             else         acc <= acc + sum_3;

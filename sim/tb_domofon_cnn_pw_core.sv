@@ -10,7 +10,7 @@
 
 module tb_domofon_cnn_pw_core;
 
-    localparam int MaxPix = 8;
+    localparam int MaxPix = 16;
 
     logic clk = 0;
     always #(3.226/2) clk = ~clk;
@@ -213,11 +213,15 @@ module tb_domofon_cnn_pw_core;
         rst_n = 1'b1;
         repeat (5) @(posedge clk);
 
-        run_one_block(1, 1, 8, 1'b0);   // small, full pix block
+        run_one_block(1, 1, 8, 1'b0);   // small, partial pix block
         run_one_block(2, 2, 8, 1'b0);   // multi oc/ic tile
         run_one_block(1, 3, 5, 1'b0);   // odd pix count, odd in_tiles
         run_one_block(2, 1, 1, 1'b1);   // FC-like: raw i32 output, 1 pixel
         run_one_block(1, 2, 3, 1'b1);   // raw mode, multiple pixels
+        // MaxPix=16 cases (EXPERIMENT 2026-07-25: 16-pixel blocks + 4x drain)
+        run_one_block(2, 2, 16, 1'b0);  // full 16-pixel block
+        run_one_block(1, 2, 11, 1'b0);  // partial block above old max of 8
+        run_one_block(1, 1, 16, 1'b1);  // raw mode at full new block size
 
         $display("PW CORE TEST DONE: checked=%0d errors=%0d", checked, errors);
         if (errors == 0) $display("PW CORE TEST PASS");
