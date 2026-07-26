@@ -57,6 +57,19 @@ module tb_domofon_cnn_engine_realL01;
         .mem_wr_idle(mem_wr_idle)
     );
 
+    // --- profil stanow rdzenia DW (dodane 2026-07-26) ---
+    localparam int NST = 11;
+    int unsigned dw_cyc [NST];
+    string st_name [NST];
+    initial begin
+        st_name[0]="S_IDLE"; st_name[1]="S_WEIGHTS"; st_name[2]="S_PRIME";
+        st_name[3]="S_ROW_LOAD"; st_name[4]="S_ADDR_SETUP"; st_name[5]="S_COL_READ";
+        st_name[6]="S_COL_WAIT"; st_name[7]="S_COMPUTE"; st_name[8]="S_DONE";
+        st_name[9]="(nieuzywany)"; st_name[10]="(nieuzywany)";
+        for (int i=0;i<NST;i++) dw_cyc[i]=0;
+    end
+    always @(posedge clk) if (rst_n) dw_cyc[int'(dut.u_dw.state)]++;
+
     logic [255:0] mem [0:MEM_WORDS-1];
 
     assign req_ready = 1'b1;
@@ -305,6 +318,14 @@ module tb_domofon_cnn_engine_realL01;
 
         if (errors == 0) $display("REAL-L01 REPRO TEST PASS");
         else             $display("REAL-L01 REPRO TEST FAIL: %0d errors", errors);
+        begin
+            automatic int unsigned tot = 0;
+            for (int i = 1; i < NST; i++) tot += dw_cyc[i];
+            $display("=== DW STATE PROFILE (bez S_IDLE), razem %0d cykli ===", tot);
+            for (int i = 1; i < NST; i++)
+                if (dw_cyc[i] > 0)
+                    $display("  %-16s %8d  %5.1f%%", st_name[i], dw_cyc[i], 100.0*dw_cyc[i]/tot);
+        end
         $finish;
     end
 

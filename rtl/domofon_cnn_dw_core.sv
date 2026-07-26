@@ -82,7 +82,7 @@ module domofon_cnn_dw_core #(
     typedef enum logic [3:0] {
         S_IDLE, S_WEIGHTS, S_PRIME, S_ROW_LOAD,
         S_ADDR_SETUP, S_COL_READ, S_COL_WAIT,
-        S_COMPUTE, S_COMPUTE_WAIT, S_DRAIN, S_DONE
+        S_COMPUTE, S_DONE
     } state_e;
     state_e state;
 
@@ -247,22 +247,42 @@ module domofon_cnn_dw_core #(
     // own registration + 4 for the lane's v1/v2/v3/acc_valid stages), so
     // this needs 5 pipeline stages (index 0..4), not 4 -- an earlier
     // version of this array was sized 4 and was one cycle short.
+    // acc32 buffer selects + the pixel coordinates that belong to each
+    // buffer, declared here because wbuf_d below samples acc_wr_buf.
+    logic       acc_wr_buf;      // buffer the lanes accumulate into
+    logic       acc_rd_buf;      // buffer the drain is reading
+    logic [7:0] acc_x [2], acc_y [2];
+
     logic [1:0] g_done_d [5];
+    logic       wbuf_d   [5];    // ktory bufor acc32 obowiazywal przy tym wydaniu
     always_ff @(posedge clk) begin
         g_done_d[0] <= g_cnt;
-        for (int i = 1; i < 5; i++) g_done_d[i] <= g_done_d[i-1];
+        wbuf_d[0]   <= acc_wr_buf;
+        for (int i = 1; i < 5; i++) begin
+            g_done_d[i] <= g_done_d[i-1];
+            wbuf_d[i]   <= wbuf_d[i-1];
+        end
     end
 
     // acc[] snapshot per group: since each physical lane's acc is reused
     // (time-multiplexed) across groups, capture the finished group's 8
     // values into a 32-wide array before the lanes move on to the next
     // group and overwrite them.
-    logic signed [31:0] acc32 [32];
+    // 2026-07-26: double-buffered so the drain can read pixel N's results
+    // while the MAC lanes are already accumulating pixel N+1 into the other
+    // half. wbuf_d[4] is the buffer that was current when THIS issue was
+    // made -- it has to ride the same 5 stages as g_done_d, for exactly the
+    // reason g_done_d itself does.
+    logic signed [31:0] acc32 [2][32];
     always_ff @(posedge clk) begin
         for (int l = 0; l < 8; l++)
             if (lane_acc_final[l])
-                acc32[{g_done_d[4], l[2:0]}] <= lane_acc[l];
+                acc32[wbuf_d[4]][{g_done_d[4], l[2:0]}] <= lane_acc[l];
     end
+
+    // A pixel's accumulation is complete when the LAST channel group (3)
+    // retires. That pulse hands the buffer to the drain FSM.
+    wire pixel_acc_done = lane_acc_final[0] && (g_done_d[4] == 2'd3);
 
     // ------------------------------------------------------------------
     // shared requant drain. EXPERIMENT (2026-07-25): parallelized 1 -> 4
@@ -273,8 +293,85 @@ module domofon_cnn_dw_core #(
     // unit's index is {dl[4:2], j} with j a per-unit constant -- an 8:1
     // group select instead of the old 32:1 full-lane select.
     // ------------------------------------------------------------------
+    // Drain runs as its OWN small FSM now, concurrent with the main
+    // per-pixel loop. Before this it was states S_COMPUTE_WAIT (6) +
+    // S_DRAIN (8) inside that loop = 14 of the 39 cycles a pixel took,
+    // with the MAC lanes and the row-buffer read port both idle throughout.
+    // Measured (tb_domofon_cnn_engine_realL01, DW state profile): the
+    // per-pixel loop is 87% of dw_core's time and only 31% of it issued
+    // MACs.
     logic [5:0]  dl;
-    wire         rq_issue = (state == S_DRAIN);
+    logic        drain_busy;
+    logic        drain_pending;
+    logic        done_buf;
+    logic [7:0]  drain_x, drain_y;
+    wire         rq_issue = drain_busy;
+
+    // Which buffer is ready to drain THIS cycle: on a retirement it is the
+    // one that issue was tagged with (wbuf_d[4]); otherwise it is whatever
+    // an earlier retirement parked in done_buf. Written as a wire because
+    // done_buf is assigned non-blocking in the same block -- reading it
+    // there would take the stale value.
+    wire       ready_buf   = pixel_acc_done ? wbuf_d[4] : done_buf;
+    wire       drain_can_go = !drain_busy && (pixel_acc_done || drain_pending);
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            acc_wr_buf    <= 1'b0;
+            acc_rd_buf    <= 1'b0;
+            drain_busy    <= 1'b0;
+            drain_pending <= 1'b0;
+            done_buf      <= 1'b0;
+            dl            <= '0;
+            drain_x       <= '0;
+            drain_y       <= '0;
+        end else if (state == S_IDLE) begin
+            acc_wr_buf    <= 1'b0;
+            acc_rd_buf    <= 1'b0;
+            drain_busy    <= 1'b0;
+            drain_pending <= 1'b0;
+            dl            <= '0;
+        end else begin
+            // A pixel retiring always hands its buffer over and flips the
+            // lanes to the other one, whether or not the drain can start
+            // right now.
+            if (pixel_acc_done) begin
+                done_buf   <= wbuf_d[4];
+                acc_wr_buf <= ~wbuf_d[4];
+            end
+
+            // drain_pending is a latch, not a bet on timing: without it, a
+            // retirement landing while the drain was still busy would be
+            // dropped silently. The ~25-cycle gap between retirements makes
+            // that impossible today, but this module's history is a list of
+            // things that held until a parameter moved.
+            if (pixel_acc_done && !drain_can_go) drain_pending <= 1'b1;
+
+            if (drain_can_go) begin
+                drain_pending <= 1'b0;
+                acc_rd_buf    <= ready_buf;
+                drain_x       <= acc_x[ready_buf];
+                drain_y       <= acc_y[ready_buf];
+                drain_busy    <= 1'b1;
+                dl            <= '0;
+            end else if (drain_busy) begin
+                if (dl == 6'd28) begin
+                    drain_busy <= 1'b0;
+                    dl         <= '0;
+                end else begin
+                    dl <= dl + 6'd4;
+                end
+            end
+        end
+    end
+
+    // (acc_x/acc_y declared above with the buffer selects)
+    always_ff @(posedge clk) begin
+        if (state == S_ADDR_SETUP) begin
+            acc_x[acc_wr_buf] <= cx;
+            acc_y[acc_wr_buf] <= cy;
+        end
+    end
 
     logic        rq_issue_d;
     // lane_d/dx_d/dy_d must track the total dl->rq_ov latency: 1 cycle
@@ -295,10 +392,10 @@ module domofon_cnn_dw_core #(
         lane_d[0]  <= dl[4:0];
         for (int j = 0; j < 4; j++) begin
             rq_par_d[j] <= par_mem[{dl[4:2], 2'(j)}];
-            rq_mac_d[j] <= acc32[{dl[4:2], 2'(j)}];
+            rq_mac_d[j] <= acc32[acc_rd_buf][{dl[4:2], 2'(j)}];
         end
-        dx_d[0]    <= cx;
-        dy_d[0]    <= cy;
+        dx_d[0]    <= drain_x;
+        dy_d[0]    <= drain_y;
         for (int i = 1; i < 8; i++) begin
             lane_d[i] <= lane_d[i-1];
             dx_d[i]   <= dx_d[i-1];
@@ -360,6 +457,20 @@ module domofon_cnn_dw_core #(
     // the general rule is about)
     logic [3:0] wait_cnt;
 
+    // One pixel at a time inside the MAC-lane pipeline. The next pixel's
+    // read phase (13 cycles) always covers the lanes' 5-cycle drain, so
+    // this gate never actually stalls today -- it is here so that stops
+    // being something the design DEPENDS on. Set when a pixel's last
+    // issue leaves S_COMPUTE, cleared when that pixel retires into acc32.
+    logic pix_inflight;
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n)                    pix_inflight <= 1'b0;
+        else if (state == S_IDLE)      pix_inflight <= 1'b0;
+        else if (pixel_acc_done)       pix_inflight <= 1'b0;
+        else if (state == S_COMPUTE && gr_cnt == 2'd2 && g_cnt == 2'd3)
+                                       pix_inflight <= 1'b1;
+    end
+
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             state <= S_IDLE;
@@ -374,8 +485,7 @@ module domofon_cnn_dw_core #(
             cx <= '0;
             r_cnt <= '0; c_cnt <= '0;
             g_cnt <= '0; gr_cnt <= '0;
-            dl <= '0;
-            wait_cnt <= '0;
+            wait_cnt <= '0;   // dl now belongs to the drain FSM
         end else begin
             done <= 1'b0;
             unique case (state)
@@ -455,8 +565,10 @@ module domofon_cnn_dw_core #(
                     // drain the 2-stage read pipeline (rd_valid_r -> cache
                     // write) before compute starts consuming row_word[][]
                     if (wait_cnt == 4'd2) begin
-                        g_cnt <= '0; gr_cnt <= '0;
-                        state <= S_COMPUTE;
+                        if (!pix_inflight) begin
+                            g_cnt <= '0; gr_cnt <= '0;
+                            state <= S_COMPUTE;
+                        end
                     end else begin
                         wait_cnt <= wait_cnt + 4'd1;
                     end
@@ -465,8 +577,25 @@ module domofon_cnn_dw_core #(
                     if (gr_cnt == 2'd2) begin
                         gr_cnt <= '0;
                         if (g_cnt == 2'd3) begin
-                            wait_cnt <= '0;
-                            state <= S_COMPUTE_WAIT;
+                            // Pixel fully ISSUED (not yet retired -- the
+                            // lanes and the drain finish it concurrently).
+                            // Advance immediately; this is the whole point
+                            // of the change: S_COMPUTE_WAIT(6) + S_DRAIN(8)
+                            // used to sit here doing nothing with the row
+                            // buffer and the MAC array both idle.
+                            if (cx == out_w - 8'd1) begin
+                                cx <= '0;
+                                if (cy == out_h - 8'd1) begin
+                                    state <= S_DONE;
+                                end else begin
+                                    cy <= cy + 8'd1;
+                                    need_top_r <= ({1'b0, cy + 8'd1}) << (cfg_stride2 ? 1 : 0);
+                                    state <= S_ROW_LOAD;
+                                end
+                            end else begin
+                                cx <= cx + 8'd1;
+                                state <= S_ADDR_SETUP;
+                            end
                         end else begin
                             g_cnt <= g_cnt + 2'd1;
                         end
@@ -474,38 +603,11 @@ module domofon_cnn_dw_core #(
                         gr_cnt <= gr_cnt + 2'd1;
                     end
                 end
-                S_COMPUTE_WAIT: begin
-                    // drain the lane pipeline (4 stages) + acc32 capture
-                    // (1 more) before drain reads acc32
-                    if (wait_cnt == 4'd5) begin
-                        dl <= '0;
-                        state <= S_DRAIN;
-                    end else begin
-                        wait_cnt <= wait_cnt + 4'd1;
-                    end
-                end
-                S_DRAIN: begin
-                    if (dl == 6'd28) begin
-                        dl <= '0;
-                        if (cx == out_w - 8'd1) begin
-                            cx <= '0;
-                            if (cy == out_h - 8'd1) begin
-                                state <= S_DONE;
-                            end else begin
-                                cy <= cy + 8'd1;
-                                need_top_r <= ({1'b0, cy + 8'd1}) << (cfg_stride2 ? 1 : 0);
-                                state <= S_ROW_LOAD;
-                            end
-                        end else begin
-                            cx <= cx + 8'd1;
-                            state <= S_ADDR_SETUP;
-                        end
-                    end else begin
-                        dl <= dl + 6'd4;
-                    end
-                end
                 S_DONE: begin
-                    if (rq_inflight == 4'd0 && !rq_issue) begin
+                    // now also waits for the concurrent drain and for the
+                    // last pixel still inside the lane pipeline
+                    if (rq_inflight == 4'd0 && !rq_issue && !drain_busy
+                        && !drain_pending && !pix_inflight) begin
                         busy  <= 1'b0;
                         done  <= 1'b1;
                         state <= S_IDLE;
