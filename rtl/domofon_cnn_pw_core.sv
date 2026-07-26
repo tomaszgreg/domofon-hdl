@@ -52,6 +52,16 @@
 `default_nettype none
 
 module domofon_cnn_pw_core #(
+    // 2026-07-26: 16 -> 32, unblocked by acc[] moving into MLAB memory.
+    // The note below explains why 32 was impossible before; it is kept
+    // because it records the exact wall that was hit. What changed is that
+    // acc[] is no longer a register array with per-lane read muxes, so
+    // neither the LAB blowup nor the mux depth exists any more -- and the
+    // MLAB cost is IDENTICAL at 32 as at 16 (an MLAB is 32 deep x 20 wide,
+    // so a 32-deep x 32-bit 1R1W array is still 2 MLABs per lane; depth up
+    // to 32 is free, only width costs). Doubling the block halves weight
+    // DDR traffic again, which is the dominant cost of an inference.
+    //
     // EXPERIMENT (2026-07-25): 8 -> 16. Weights are re-streamed from DDR
     // for every pixel block (P_W_RD/P_W_PUSH inside the engine's per-block
     // loop, only a 2x16-beat double buffer on this side) -- measured real
@@ -64,7 +74,7 @@ module domofon_cnn_pw_core #(
     // wider needs the acc storage moved to M20K RAM first (1R1W maps onto
     // the s3b-read/s4-write pipeline; clear becomes a 32-cycle sweep in
     // S_WAIT) -- queued as follow-up, not rushed into this round.
-    parameter int MaxPix = 16
+    parameter int MaxPix = 32
 ) (
     input  wire         clk,
     input  wire         rst_n,

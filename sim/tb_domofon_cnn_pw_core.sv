@@ -10,7 +10,7 @@
 
 module tb_domofon_cnn_pw_core;
 
-    localparam int MaxPix = 16;
+    localparam int MaxPix = 32;
 
     logic clk = 0;
     always #(3.226/2) clk = ~clk;
@@ -221,7 +221,12 @@ module tb_domofon_cnn_pw_core;
         // MaxPix=16 cases (EXPERIMENT 2026-07-25: 16-pixel blocks + 4x drain)
         run_one_block(2, 2, 16, 1'b0);  // full 16-pixel block
         run_one_block(1, 2, 11, 1'b0);  // partial block above old max of 8
-        run_one_block(1, 1, 16, 1'b1);  // raw mode at full new block size
+        run_one_block(1, 1, 16, 1'b1);  // raw mode at full old block size
+        // MaxPix=32 cases (2026-07-26: acc[] in MLAB unblocked the bigger block)
+        run_one_block(2, 2, 32, 1'b0);  // full 32-pixel block
+        run_one_block(1, 2, 17, 1'b0);  // partial block just above the old max
+        run_one_block(1, 1, 31, 1'b0);  // odd partial block at the new limit
+        run_one_block(1, 1, 32, 1'b1);  // raw mode at full new block size
 
         $display("PW CORE TEST DONE: checked=%0d errors=%0d", checked, errors);
         if (errors == 0) $display("PW CORE TEST PASS");

@@ -22,7 +22,7 @@
 
 module tb_domofon_cnn_pw_mac_lane;
 
-    localparam int MaxPix = 16;
+    localparam int MaxPix = 32;
 
     logic clk = 0;
     always #(3.226/2) clk = ~clk;

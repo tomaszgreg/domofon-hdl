@@ -19,7 +19,21 @@
 
 `default_nettype none
 
-module domofon_cnn_engine (
+module domofon_cnn_engine #(
+    // Pixel block size. MUST equal the MaxPix that u_pw is built with --
+    // the engine uploads exactly this many pixels of activations per block
+    // and pw_core indexes acc[] by the same number. It used to be hardcoded
+    // as a literal 16 in four separate places (n_blocks, in_cpad8, the
+    // last-block remainder, blk_base_pix), which is exactly the shape of
+    // thing that drifts out of sync with pw_core's parameter; it is now
+    // passed down to u_pw so the two cannot disagree.
+    //
+    // Weights are re-streamed from DDR for EVERY pixel block (P_W_RD /
+    // P_W_PUSH below), so this number directly divides total weight
+    // traffic: ~76MB/inference at 8, half at 16, half again at 32.
+    // Must be a power of two (the arithmetic below uses shifts and masks).
+    parameter int PixBlock = 32
+) (
     input  wire         clk,
     input  wire         rst_n,
 
@@ -52,6 +66,8 @@ module domofon_cnn_engine (
     input  wire          mem_wr_idle
 );
 
+    localparam int PixShift = $clog2(PixBlock);
+
     // ------------------------------------------------------------------
     // compute cores
     // ------------------------------------------------------------------
@@ -75,7 +91,7 @@ module domofon_cnn_engine (
     logic [5:0]   pw_out_pix;
     logic [3:0]   pw_out_lane;
 
-    domofon_cnn_pw_core u_pw (
+    domofon_cnn_pw_core #(.MaxPix(PixBlock)) u_pw (
         .clk(clk), .rst_n(rst_n),
         .cfg_in_tiles(pw_in_tiles), .cfg_out_tiles(pw_out_tiles),
         .cfg_n_pix(pw_n_pix), .cfg_raw_out(pw_raw),
@@ -852,16 +868,16 @@ module domofon_cnn_engine (
                     out_cpad <= ((d_out_c + 31) / 32) * 32;
                     oc_tiles <= (d_out_c + 15) / 16;
                     n_pix_total <= dv_np;
-                    // EXPERIMENT (2026-07-25): pixel block 8 -> 16 (must
-                    // match pw_core's MaxPix; 32 didn't fit -- see
-                    // pw_core.sv's MaxPix comment). Weights are re-streamed
-                    // per block (P_W_RD/P_W_PUSH below), so block size
-                    // directly divides total weight DDR traffic:
-                    // ~76MB/inference at 8, half that at 16.
-                    n_blocks <= 24'((dv_np + 15) / 16);   // pixel block = 16
+                    // Pixel block = PixBlock (see the parameter's comment).
+                    // 32 was blocked until acc[] left flip-flops: the
+                    // register array plus its per-lane 32:1 read muxes hit
+                    // the fitter's LAB hard-stop (5398 vs 4680). As MLAB
+                    // memory the depth is free -- 32 deep x 32 wide is still
+                    // 2 MLABs per lane, the same as 16 deep.
+                    n_blocks <= 24'((dv_np + PixBlock - 1) >> PixShift);
                     cur_src_base <= buf_base(d_src);
                     cur_dst_base <= buf_base(d_dst);
-                    in_cpad8 <= dv_icp << 4;              // block byte stride (16 pix)
+                    in_cpad8 <= dv_icp << PixShift;       // block byte stride
                     blk_src_base <= buf_base(d_src);      // first block at row 0
                     cnt <= '0;
                     par_odd <= 1'b0;
@@ -912,9 +928,9 @@ module domofon_cnn_engine (
                     end
                 end
                 P_BLK: begin
-                    np <= (blk == n_blocks - 1 && (n_pix_total % 16) != 0)
-                          ? (n_pix_total % 16) : 16;
-                    blk_base_pix <= blk * 16;             // blk<<4, shift
+                    np <= (blk == n_blocks - 1 && (n_pix_total & (PixBlock - 1)) != 0)
+                          ? (n_pix_total & (PixBlock - 1)) : PixBlock;
+                    blk_base_pix <= blk << PixShift;
                     act_pix <= '0;
                     act_tile <= '0;
                     act_row <= '0;
