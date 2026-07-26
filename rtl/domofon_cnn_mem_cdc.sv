@@ -54,7 +54,7 @@ module domofon_cnn_mem_cdc (
     input  wire          rst_cnn_n,
 
     input  wire          eng_req_valid,
-    output logic         eng_req_ready,
+    output wire          eng_req_ready,
     input  wire          eng_req_write,
     input  wire  [31:0]  eng_req_addr,
     input  wire  [255:0] eng_req_wdata,
@@ -98,18 +98,31 @@ module domofon_cnn_mem_cdc (
     // clk_cnn-side burst buffer: serves req_seq_hint=1 reads after the
     // first beat of a run with zero further CDC crossings.
     // ------------------------------------------------------------------
+    // WINDOWED buffer (round 4): the buffer holds one naturally-aligned
+    // 512B window and serves ANY beat inside it, rather than only the one
+    // strictly-next sequential address. Two reasons:
+    //  - the DW activation feed walks pixels with a channel stride
+    //    (in_cpad bytes apart, not consecutive), so strict-sequential
+    //    matching never hit and every beat fell back to the single-beat
+    //    path -- measured ~50 cycles/beat, which is why the strided DW
+    //    layers (L03/L05/L07) dominated the DW time.
+    //  - it costs nothing: same 16 entries, the compare just moves from
+    //    "== next address" to "same window", and the index becomes a
+    //    slice of the address instead of a running counter.
     logic [255:0] cnn_buf [BurstLen];
-    logic [4:0]   cnn_buf_rd;     // 0..16 (16 = exhausted)
-    logic [31:0]  cnn_buf_addr;   // address of cnn_buf[cnn_buf_rd] if valid
+    logic [31:0]  cnn_buf_base;   // 512B-aligned base of the held window
     logic         cnn_buf_valid;
 
+    localparam logic [31:0] WinMask = ~32'(BurstLen*32 - 1);
+
     wire is_bulk_read = eng_req_valid && !eng_req_write && eng_req_seq_hint;
+    wire [31:0] req_win_base = eng_req_addr & WinMask;
     // gated on is_bulk_read itself: without this, a stale eng_req_addr
     // (e.g. during a write, or while eng_req_valid is low) could
-    // coincidentally match cnn_buf_addr and spuriously fire a response
+    // coincidentally match the held window and spuriously fire a response
     // for a request that was never actually made.
-    wire buf_hit = is_bulk_read && cnn_buf_valid && (cnn_buf_rd < BurstLen[4:0]) &&
-                   (eng_req_addr == cnn_buf_addr);
+    wire buf_hit  = is_bulk_read && cnn_buf_valid && (req_win_base == cnn_buf_base);
+    wire [3:0] buf_idx = eng_req_addr[8:5];   // beat within the window
 
     // ------------------------------------------------------------------
     // ORIGINAL single-beat path: writes and req_seq_hint=0 reads only.
@@ -175,7 +188,8 @@ module domofon_cnn_mem_cdc (
     // NEW bulk-fetch path: req_seq_hint=1 reads that miss cnn_buf.
     // ------------------------------------------------------------------
     logic         bulk_req_toggle_cnn;
-    logic [31:0]  bulk_addr_hold;
+    logic [31:0]  bulk_addr_hold;     // window base being fetched (aligned)
+    logic [3:0]   bulk_idx_hold;      // beat inside it the engine asked for
     logic         bulk_pending_cnn;   // fetch handed off, awaiting the data
 
     // !eng_req_ready guards against re-triggering on the SAME still-valid
@@ -202,7 +216,8 @@ module domofon_cnn_mem_cdc (
         end else begin
             if (bulk_fire) begin
                 bulk_req_toggle_cnn <= ~bulk_req_toggle_cnn;
-                bulk_addr_hold      <= eng_req_addr;
+                bulk_addr_hold      <= req_win_base;   // fetch the whole window
+                bulk_idx_hold       <= buf_idx;
                 bulk_pending_cnn    <= 1'b1;
             end else if (bulk_data_edge_cnn && bulk_pending_cnn) begin
                 bulk_pending_cnn <= 1'b0;
@@ -347,24 +362,18 @@ module domofon_cnn_mem_cdc (
         if (!rst_cnn_n) begin
             eng_resp_valid <= 1'b0;
             cnn_buf_valid  <= 1'b0;
-            cnn_buf_rd     <= 5'(BurstLen);
         end else begin
             eng_resp_valid <= 1'b0;
 
             if (buf_hit) begin
                 eng_resp_valid <= 1'b1;
-                eng_resp_data  <= cnn_buf[cnn_buf_rd];
-                cnn_buf_rd     <= cnn_buf_rd + 5'd1;
-                cnn_buf_addr   <= cnn_buf_addr + 32'd32;
-                if (cnn_buf_rd == BurstLen[4:0] - 5'd1)
-                    cnn_buf_valid <= 1'b0;
+                eng_resp_data  <= cnn_buf[buf_idx];
             end else if (bulk_data_edge_cnn) begin
                 for (int i = 0; i < BurstLen; i++)
                     cnn_buf[i] <= axi_burst_stage[i];
                 eng_resp_valid <= 1'b1;
-                eng_resp_data  <= axi_burst_stage[0];
-                cnn_buf_addr   <= bulk_addr_hold + 32'd32;
-                cnn_buf_rd     <= 5'd1;
+                eng_resp_data  <= axi_burst_stage[bulk_idx_hold];
+                cnn_buf_base   <= bulk_addr_hold;
                 cnn_buf_valid  <= 1'b1;
             end else if (resp_edge_cnn) begin
                 eng_resp_valid <= 1'b1;
@@ -380,16 +389,20 @@ module domofon_cnn_mem_cdc (
         end
     end
 
-    // eng_req_ready: local buf hit and fresh bulk-fetch completion both
-    // resolve in the SAME cycle their data becomes available (matching
-    // the engine's own req_valid->req_ready->[later]->resp_valid
-    // contract -- req_ready just frees the port for the next op, separate
-    // from resp_valid/rd_inflight which gates actual read completion);
-    // the single-beat path keeps its original ack-edge timing.
-    always_ff @(posedge clk_cnn or negedge rst_cnn_n) begin
-        if (!rst_cnn_n) eng_req_ready <= 1'b0;
-        else            eng_req_ready <= buf_hit || bulk_data_edge_cnn || req_ack_edge_cnn;
-    end
+    // eng_req_ready is COMBINATIONAL on a window hit (round 4). It used to
+    // be registered, which capped sequential reads at 2 cycles/beat: the
+    // engine issued in cycle N, saw ready in N+1, and could only present
+    // the next address in N+2. Accepting in the same cycle the hit is
+    // detected sustains 1 beat/cycle, with the data still arriving one
+    // cycle later (eng_resp_valid stays registered) -- the engine's
+    // contract only requires req_ready to free the port, it does not
+    // require ready and resp to be simultaneous.
+    //
+    // No combinational loop: buf_hit depends on eng_req_valid/addr, and
+    // the engine turns req_ready into a registered next-address, so the
+    // path ends at a flop. It does lengthen a clk_cnn path -- watch the
+    // Fmax margin (183MHz achieved vs 150MHz target leaves room).
+    assign eng_req_ready = buf_hit || bulk_data_edge_cnn || req_ack_edge_cnn;
 
 endmodule
 

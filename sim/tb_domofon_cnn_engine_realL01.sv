@@ -98,6 +98,7 @@ module tb_domofon_cnn_engine_realL01;
     localparam logic [31:0] BUF_A     = 32'h00A0_0000;
     localparam logic [31:0] BUF_B     = 32'h00B0_0000;
     localparam logic [31:0] BUF_IN    = 32'h00C0_0000;
+    localparam logic [31:0] XP_SRC_OFF = 32'h0008_0000;  // matches the engine
     localparam logic [31:0] BUF_OUT   = 32'h00D0_0000;
 
     int errors = 0;
@@ -201,15 +202,41 @@ module tb_domofon_cnn_engine_realL01;
         $fclose(fd);
         $display("loaded blob: %0d bytes", addr);
 
-        // load input at BUF_IN
-        fd = $fopen("input_int8.bin", "rb");
-        addr = 0;
-        while ($fread(byte_v, fd) == 1) begin
-            mem[(BUF_IN + addr) >> 5][((BUF_IN+addr) % 32)*8 +: 8] = byte_v;
-            addr++;
+        // Input. Two modes, selected by +EXPAND:
+        //  - default: preload the 401KB im2col tensor exactly as the CPU
+        //    used to build it.
+        //  - +EXPAND: preload only the compact 112x112x4 image and set
+        //    cfg_bufin[0], making the engine build the im2col tensor
+        //    itself. compact_in.bin is derived from input_int8.bin by
+        //    taking the centre tap (channels 12..14), which IS the
+        //    original pixel -- so a correct expansion must reproduce
+        //    input_int8.bin byte for byte, and the layer checks below then
+        //    prove the whole path end to end.
+        if ($test$plusargs("EXPAND")) begin
+            fd = $fopen("compact_in.bin", "rb");
+            if (fd == 0) begin
+                $display("ERROR: cannot open compact_in.bin");
+                $finish;
+            end
+            addr = 0;
+            while ($fread(byte_v, fd) == 1) begin
+                mem[(BUF_IN + XP_SRC_OFF + addr) >> 5]
+                   [(((BUF_IN + XP_SRC_OFF + addr) % 32))*8 +: 8] = byte_v;
+                addr++;
+            end
+            $fclose(fd);
+            cfg_bufin = BUF_IN | 32'd1;    // request the expansion pre-pass
+            $display("loaded COMPACT input: %0d bytes (expand mode)", addr);
+        end else begin
+            fd = $fopen("input_int8.bin", "rb");
+            addr = 0;
+            while ($fread(byte_v, fd) == 1) begin
+                mem[(BUF_IN + addr) >> 5][((BUF_IN+addr) % 32)*8 +: 8] = byte_v;
+                addr++;
+            end
+            $fclose(fd);
+            $display("loaded input: %0d bytes", addr);
         end
-        $fclose(fd);
-        $display("loaded input: %0d bytes", addr);
 
         @(posedge rst_n);
         repeat (3) @(posedge clk);
@@ -248,6 +275,30 @@ module tb_domofon_cnn_engine_realL01;
         end
 
         // L00's output within THIS SAME chained run (not just standalone)
+        // In expand mode, first prove the engine rebuilt the im2col tensor
+        // exactly. Checking this separately from the layer outputs means a
+        // failure points straight at the expander rather than at whichever
+        // layer happens to consume the damage.
+        if ($test$plusargs("EXPAND")) begin
+            int xp_bad = 0;
+            fd = $fopen("input_int8.bin", "rb");
+            addr = 0;
+            while ($fread(byte_v, fd) == 1) begin
+                if (mem[(BUF_IN + addr) >> 5][((BUF_IN+addr) % 32)*8 +: 8] !== byte_v) begin
+                    if (xp_bad < 8)
+                        $display("EXPAND MISMATCH byte %0d (pix %0d ch %0d): got=%0d want=%0d",
+                                  addr, addr/32, addr%32,
+                                  $signed(mem[(BUF_IN+addr) >> 5][((BUF_IN+addr) % 32)*8 +: 8]),
+                                  $signed(byte_v));
+                    xp_bad++;
+                end
+                addr++;
+            end
+            $fclose(fd);
+            $display("expanded im2col tensor: checked %0d bytes, %0d mismatches", addr, xp_bad);
+            errors += xp_bad;
+        end
+
         check_region("layer00_out.bin", BUF_A, 112, 112, 32);
         // compare L01 output (DW, 32ch, 112x112, dst=bufB per real descriptor)
         check_region("layer01_out.bin", BUF_B, 112, 112, 32);

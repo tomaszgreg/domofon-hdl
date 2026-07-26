@@ -280,6 +280,48 @@ module tb_domofon_cnn_mem_cdc_bulk;
         cycles_per_beat = real'(t1 - t0) / real'(n) / 6.667;
     endtask
 
+    // PIPELINED sequential stream -- mimics domofon_cnn_engine's own stream
+    // mode (hold req_valid, advance the address on every req_ready, let
+    // responses land later in issue order) rather than do_read's
+    // wait-for-response-then-issue-next. do_seq_run above measures round
+    // trip LATENCY and so reports ~5 cyc/beat no matter what the bridge
+    // does; this measures THROUGHPUT, which is what the engine actually
+    // sees and what the 1-beat/cycle work targets.
+    task automatic do_seq_stream(input logic [31:0] base, input int n,
+                                  output real cycles_per_beat);
+        automatic time t0, t1;
+        automatic int issued = 0, got = 0;
+        automatic logic [31:0] exp_addr [$];
+        t0 = $time;
+        @(negedge clk_cnn);
+        eng_req_write    <= 1'b0;
+        eng_req_seq_hint <= 1'b1;
+        eng_req_valid    <= 1'b1;
+        eng_req_addr     <= base;
+        forever begin
+            @(posedge clk_cnn);
+            if (eng_resp_valid) begin
+                automatic logic [31:0] a = exp_addr.pop_front();
+                if (eng_resp_data !== shadow[a]) begin
+                    $display("STREAM MISMATCH addr=%08h expected=%064h got=%064h",
+                              a, shadow[a], eng_resp_data);
+                    errors++;
+                end
+                got++;
+                reads_done++;
+            end
+            if (eng_req_valid && eng_req_ready) begin
+                exp_addr.push_back(eng_req_addr);
+                issued++;
+                if (issued == n) eng_req_valid <= 1'b0;
+                else             eng_req_addr  <= base + 32'(issued*32);
+            end
+            if (got == n) break;
+        end
+        t1 = $time;
+        cycles_per_beat = real'(t1 - t0) / real'(n) / 6.667;
+    endtask
+
     initial begin
         automatic real cpb;
         eng_req_valid = 1'b0;
@@ -312,6 +354,19 @@ module tb_domofon_cnn_mem_cdc_bulk;
         // serve stale data from the first run)
         do_seq_run(32'd0, 16, cpb);
         $display("second run (same base, re-fetch): %0.2f clk_cnn cycles/beat average", cpb);
+
+        // throughput (what the engine actually sees), 64 beats = 4 windows
+        do_seq_stream(32'd0, 64, cpb);
+        $display("PIPELINED stream: %0.2f clk_cnn cycles/beat average", cpb);
+        // strided walk: 64B stride, the DW-feed-with-2-tiles pattern that
+        // used to miss the buffer entirely and take the single-beat path
+        begin
+            automatic time s0 = $time;
+            automatic int nstr = 16;
+            for (int i = 0; i < nstr; i++) do_read(32'(i*64), 1'b1);
+            $display("STRIDED(64B) walk: %0.2f clk_cnn cycles/beat average",
+                      real'($time - s0) / real'(nstr) / 6.667);
+        end
 
         // randomized mix: writes, hint=0 reads, hint=1 short runs
         for (int i = 0; i < 300; i++) begin

@@ -44,7 +44,7 @@ module domofon_cnn_engine (
     // sequential-stream hint: the next reads will be consecutive 32B words
     // (lets an AXI adapter prefetch in bursts; pure hint, correctness never
     // depends on it)
-    output logic         req_seq_hint,
+    output wire          req_seq_hint,
     input  wire          resp_valid,
     input  wire [255:0]  resp_data,
     // all posted writes have completed (B responses in); the sequencer
@@ -159,6 +159,17 @@ module domofon_cnn_engine (
     logic [31:0]  of_strb [OfDepth];
     logic [7:0]   of_wr, of_rd;
     wire          of_empty = (of_wr == of_rd);
+    // The expander pushes far faster than the write path drains, so unlike
+    // the core drains (which are naturally paced by compute) it has to be
+    // told to wait. The FIFO has no overflow detection -- an overrun would
+    // silently corrupt output -- so the margin is deliberately generous.
+    wire          of_room  = ((of_wr - of_rd) < 8'(OfDepth - 4));
+
+    // expander -> output FIFO handoff (the FIFO is written in the collect
+    // block; a second driver there would be a multi-driver error)
+    logic        xp_push;
+    logic [31:0] xp_push_addr;
+    logic [255:0] xp_push_data;
 
     logic [31:0] blk_base_pix;
     logic [31:0] cur_tile;
@@ -304,10 +315,19 @@ module domofon_cnn_engine (
                 end
 
                 // ---- push into the output FIFO ----
+                // c3_valid (core outputs) and xp_push (im2col pre-pass) are
+                // mutually exclusive by construction: the pre-pass runs to
+                // completion before any layer starts, so no core can be
+                // producing output while it pushes.
                 if (c3_valid) begin
                     of_addr[of_wr[6:0]] <= c3_addr;
                     of_strb[of_wr[6:0]] <= c3_strb;
                     of_data[of_wr[6:0]] <= c3_data;
+                    of_wr <= of_wr + 8'd1;
+                end else if (xp_push) begin
+                    of_addr[of_wr[6:0]] <= xp_push_addr;
+                    of_strb[of_wr[6:0]] <= 32'hFFFF_FFFF;
+                    of_data[of_wr[6:0]] <= xp_push_data;
                     of_wr <= of_wr + 8'd1;
                 end
             end
@@ -422,8 +442,9 @@ module domofon_cnn_engine (
     // ------------------------------------------------------------------
     // sequencer FSM
     // ------------------------------------------------------------------
-    typedef enum logic [4:0] {
+    typedef enum logic [5:0] {
         S_IDLE, S_HDR, S_DESC_LO, S_DESC_HI, S_DERIVE, S_DERIVE1B, S_DERIVE1C, S_DERIVE2, S_DERIVE3,
+        X_LOAD_RD, X_LOAD_UNP, X_SWEEP_A, X_SWEEP_B, X_SWEEP_C, X_SWEEP_D, X_DRAIN,
         P_PAR_RD, P_PAR_W,
         P_BLK, P_ACT_STR, P_ACT_FEED, P_GO, P_W_STR, P_W_FEED, P_WAIT,
         D_TILE, D_PAR_RD, D_PAR_W, D_GO, D_W_STR, D_W_FEED,
@@ -432,14 +453,125 @@ module domofon_cnn_engine (
     } state_e;
     state_e state;
 
-    // sequential prefetch hint: everything the sequencer reads is a
-    // consecutive run except the DW pixel feed with channel stride
-    // (in_tiles > 1); the first dw layer (32ch) is fully sequential.
+    // Prefetch hint: now unconditionally on. It used to be suppressed for
+    // the DW pixel feed when in_tiles > 1, because that walk is
+    // channel-strided rather than consecutive and the bridge's buffer only
+    // matched strictly-sequential addresses -- so those reads took the
+    // single-beat path at ~50 cycles/beat, which measurement showed was
+    // most of the DW time (L03 7.4ms, L05 6.1ms, L07 3.7ms).
+    //
+    // The bridge now matches any beat inside the held 512B window, so a
+    // strided walk still hits (512/in_cpad times per fetch). Even in the
+    // worst case -- in_cpad >= 512, where every access lands in a fresh
+    // window -- a bulk fetch (~34 cycles) beats the single-beat round trip
+    // (~50), and DDR bandwidth is nowhere near the limit (0.09 of 9.9
+    // GB/s), so over-fetching costs nothing that matters here.
+    assign req_seq_hint = 1'b1;
+
+    // ------------------------------------------------------------------
+    // im2col expansion pre-pass (round 4)
+    //
+    // The CPU used to build the 27-channel im2col tensor itself and push
+    // all 401KB over the h2f_lw CSR trickle. That upload measured ~43ms
+    // (425ns per 32-bit word, and the cost is the bridge round trip, not
+    // the store -- a barrier-free store only got it from 605 to 425ns), so
+    // it alone exceeded the whole latency target. LPDDR4B has no HPS-side
+    // data mapping, so the only way down is to send fewer bytes.
+    //
+    // Now the CPU sends the plain 112x112 image as 4 bytes/pixel (BGR +
+    // one pad byte, 50KB -> ~5ms) and this pre-pass expands it in place
+    // into the layout L00 expects. 4 bytes rather than 3 purely so a pixel
+    // never straddles a 32B beat: it costs 12.5KB of upload and removes
+    // all byte-shifting logic.
+    //
+    // Enabled by bit 0 of cfg_bufin, which is otherwise always 0 (buffers
+    // are 32B-aligned). Using a spare address bit rather than a new
+    // control register keeps this a pure-RTL change -- a new CSR would
+    // mean regenerating the Qsys system, which this project treats as the
+    // risky operation (see qsys-generation-pitfalls). Callers that already
+    // upload pre-expanded tensors pass an aligned address and are
+    // unaffected.
+    //
+    // Channel order must match CNNQuantizeInput exactly:
+    //   ch = ((ky+1)*3 + (kx+1))*3 + c,  ky,kx in -1..1, c = 0..2 (BGR)
+    // with zeros outside the image.
+    // ------------------------------------------------------------------
+    localparam int XP_W       = 112;
+    localparam int XP_H       = 112;
+    localparam int XP_ROWBEATS = XP_W*4/32;              // 14 beats per row
+    localparam logic [31:0] XP_SRC_OFF = 32'h0008_0000;  // compact image sits here
+
+    logic [31:0] xp_dst_base, xp_src_base;
+    logic [6:0]  xp_y, xp_x;
+    logic [1:0]  xp_slot;        // which of the 3 cached rows is loading
+    logic [3:0]  xp_beat;
+    logic [2:0]  xp_unp;
+    logic [255:0] xp_beat_data;
+    logic [31:0] rowpix0 [XP_W];
+    logic [31:0] rowpix1 [XP_W];
+    logic [31:0] rowpix2 [XP_W];
+    logic        xp_rowok [3];   // row in bounds (else the whole row reads 0)
+    logic [23:0] xp_p [3][2];    // captured kx=-1 and kx=0 pixels per row
+
+    // three separate arrays, not one [3][112]: each needs its own read
+    // port during the sweep, and separate arrays is what makes Quartus
+    // infer three independent M20Ks rather than one array it cannot
+    // multi-port (registers would cost ~10k FFs, which do not fit at 94%).
+    logic [6:0]  xp_rd_idx;
+    logic [31:0] xp_q0, xp_q1, xp_q2;
     always_comb begin
-        case (state)
-            D_FEED_RD, D_FEED_PUSH: req_seq_hint = (in_tiles == 32'd1);
-            default:                req_seq_hint = 1'b1;
+        unique case (state)
+            X_SWEEP_A: xp_rd_idx = xp_x - 7'd1;
+            X_SWEEP_B: xp_rd_idx = xp_x;
+            default:   xp_rd_idx = xp_x + 7'd1;
         endcase
+    end
+    always_ff @(posedge clk) begin
+        xp_q0 <= rowpix0[xp_rd_idx];
+        xp_q1 <= rowpix1[xp_rd_idx];
+        xp_q2 <= rowpix2[xp_rd_idx];
+    end
+
+    // row index currently being loaded, and whether it is inside the image
+    wire signed [8:0] xp_row_idx = 9'(xp_y) - 9'sd1 + 9'({7'd0, xp_slot});
+    wire              xp_row_inb = (xp_row_idx >= 9'sd0) && (xp_row_idx < 9'sd112);
+
+    // row-cache write port. Kept in its own block so Quartus infers three
+    // simple dual-port M20Ks (one write, one read each); folding these
+    // writes into the big FSM case tends to push them into registers,
+    // which at ~10k FFs would not fit.
+    wire        xp_wr_en   = (state == X_LOAD_UNP);
+    wire [6:0]  xp_wr_idx  = {xp_beat[3:0], xp_unp};      // beat*8 + unp
+    wire [31:0] xp_wr_data = xp_beat_data[{26'd0, xp_unp} * 32 +: 32];
+    always_ff @(posedge clk) begin
+        if (xp_wr_en && xp_slot == 2'd0) rowpix0[xp_wr_idx] <= xp_wr_data;
+        if (xp_wr_en && xp_slot == 2'd1) rowpix1[xp_wr_idx] <= xp_wr_data;
+        if (xp_wr_en && xp_slot == 2'd2) rowpix2[xp_wr_idx] <= xp_wr_data;
+    end
+
+    // assembled 32B word for the pixel emitted in X_SWEEP_D. kx=-1 and
+    // kx=0 were captured in B and C; kx=+1 is the registered read landing
+    // in D itself.
+    wire [23:0] xp_qb [3];
+    assign xp_qb[0] = xp_q0[23:0];
+    assign xp_qb[1] = xp_q1[23:0];
+    assign xp_qb[2] = xp_q2[23:0];
+
+    logic [255:0] xp_word;
+    always_comb begin
+        xp_word = '0;
+        for (int ky = 0; ky < 3; ky++) begin
+            for (int kx = 0; kx < 3; kx++) begin
+                if (xp_rowok[ky]) begin
+                    if (kx == 0)
+                        xp_word[(ky*3 + kx)*24 +: 24] = xp_p[ky][0];
+                    else if (kx == 1)
+                        xp_word[(ky*3 + kx)*24 +: 24] = xp_p[ky][1];
+                    else if (xp_x != 7'(XP_W-1))
+                        xp_word[(ky*3 + kx)*24 +: 24] = xp_qb[ky];
+                end
+            end
+        end
     end
 
     logic [31:0] cnt;            // generic loop counter
@@ -486,6 +618,7 @@ module domofon_cnn_engine (
             dw_par_we <= 1'b0;
             collect_reset <= 1'b0;
             rd_stream_start <= 1'b0;
+            xp_push <= 1'b0;
             layer <= '0;
             dw_tile_tog <= 1'b0;
         end else begin
@@ -497,6 +630,7 @@ module domofon_cnn_engine (
             dw_par_we <= 1'b0;
             collect_reset <= 1'b0;
             rd_stream_start <= 1'b0;
+            xp_push <= 1'b0;      // 1-cycle push pulse into the output FIFO
             // stream-fed w ports are 1-cycle pulses now (the *_STR states
             // only launch a stream when the sink is guaranteed ready for
             // every beat, so no held-until-ready handshake is needed) --
@@ -510,9 +644,117 @@ module domofon_cnn_engine (
                         busy <= 1'b1;
                         layer <= '0;
                         collect_reset <= 1'b1;
-                        rd_req <= 1'b1;
+                        if (cfg_bufin[0]) begin
+                            // im2col pre-pass first; S_HDR runs after it
+                            xp_dst_base <= cfg_bufin & ~32'd31;
+                            xp_src_base <= (cfg_bufin & ~32'd31) + XP_SRC_OFF;
+                            xp_y <= '0; xp_x <= '0;
+                            xp_slot <= '0; xp_beat <= '0; xp_unp <= '0;
+                            state <= X_LOAD_RD;
+                        end else begin
+                            rd_req <= 1'b1;
+                            rd_addr <= cfg_blob_base;
+                            state <= S_HDR;
+                        end
+                    end
+                end
+
+                // ---------------- im2col expansion ----------------
+                // Reload all three source rows for every output row rather
+                // than rotating slots. It costs 3x the row reads (~0.5ms
+                // total, hidden behind the write drain) and removes the
+                // slot-rotation and boundary bookkeeping entirely.
+                X_LOAD_RD: begin
+                    if (!rd_req) begin
+                        if (!xp_row_inb) begin
+                            xp_rowok[xp_slot] <= 1'b0;
+                            xp_beat <= '0;
+                            if (xp_slot == 2'd2) begin
+                                xp_slot <= '0;
+                                xp_x    <= '0;
+                                state   <= X_SWEEP_A;
+                            end else begin
+                                xp_slot <= xp_slot + 2'd1;
+                            end
+                        end else begin
+                            xp_rowok[xp_slot] <= 1'b1;
+                            rd_addr <= xp_src_base
+                                       + 32'($unsigned(xp_row_idx)) * 32'(XP_W*4)
+                                       + {24'd0, xp_beat, 5'd0};
+                            rd_req  <= 1'b1;
+                        end
+                    end else if (rd_done) begin
+                        rd_req       <= 1'b0;
+                        xp_beat_data <= rd_data;
+                        xp_unp       <= '0;
+                        state        <= X_LOAD_UNP;
+                    end
+                end
+                // one beat = 8 pixels; the row arrays are single-write-port
+                // so they go in one per cycle
+                X_LOAD_UNP: begin
+                    xp_unp <= xp_unp + 3'd1;
+                    if (xp_unp == 3'd7) begin
+                        if (xp_beat == 4'(XP_ROWBEATS-1)) begin
+                            xp_beat <= '0;
+                            if (xp_slot == 2'd2) begin
+                                xp_slot <= '0;
+                                xp_x    <= '0;
+                                state   <= X_SWEEP_A;
+                            end else begin
+                                xp_slot <= xp_slot + 2'd1;
+                                state   <= X_LOAD_RD;
+                            end
+                        end else begin
+                            xp_beat <= xp_beat + 4'd1;
+                            state   <= X_LOAD_RD;
+                        end
+                    end
+                end
+                // A/B/C/D walk the three cached rows at x-1, x, x+1. The
+                // arrays are registered reads, so each index needs its own
+                // cycle; the write drain is slower than this anyway.
+                X_SWEEP_A: state <= X_SWEEP_B;
+                X_SWEEP_B: begin
+                    xp_p[0][0] <= (xp_x == 7'd0) ? 24'd0 : xp_q0[23:0];
+                    xp_p[1][0] <= (xp_x == 7'd0) ? 24'd0 : xp_q1[23:0];
+                    xp_p[2][0] <= (xp_x == 7'd0) ? 24'd0 : xp_q2[23:0];
+                    state <= X_SWEEP_C;
+                end
+                X_SWEEP_C: begin
+                    xp_p[0][1] <= xp_q0[23:0];
+                    xp_p[1][1] <= xp_q1[23:0];
+                    xp_p[2][1] <= xp_q2[23:0];
+                    state <= X_SWEEP_D;
+                end
+                X_SWEEP_D: begin
+                    if (of_room) begin
+                        xp_push      <= 1'b1;
+                        xp_push_data <= xp_word;
+                        xp_push_addr <= xp_dst_base
+                                        + ((32'(xp_y) * 32'(XP_W)) + 32'(xp_x)) * 32'd32;
+                        if (xp_x == 7'(XP_W-1)) begin
+                            xp_x <= '0;
+                            if (xp_y == 7'(XP_H-1)) state <= X_DRAIN;
+                            else begin
+                                xp_y    <= xp_y + 7'd1;
+                                xp_slot <= '0;
+                                xp_beat <= '0;
+                                state   <= X_LOAD_RD;
+                            end
+                        end else begin
+                            xp_x  <= xp_x + 7'd1;
+                            state <= X_SWEEP_A;
+                        end
+                    end
+                end
+                // L00 reads bufin, so every expanded write must have landed
+                // (B responses included) before the blob starts
+                X_DRAIN: begin
+                    if (of_empty && !req_valid && mem_wr_idle) begin
+                        rd_req  <= 1'b1;
                         rd_addr <= cfg_blob_base;
-                        state <= S_HDR;
+                        state   <= S_HDR;
                     end
                 end
                 S_HDR: begin
