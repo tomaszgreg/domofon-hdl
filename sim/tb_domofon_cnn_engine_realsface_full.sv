@@ -105,6 +105,22 @@ module tb_domofon_cnn_engine_realsface_full;
         desc_field = mem[addr>>5][(addr%32)*8 +: 32];
     endfunction
 
+    // This testbench compares goldens against buffer contents AFTER the
+    // whole network has run, but the engine ping-pongs BUF_A/BUF_B -- so a
+    // layer's output only still exists at the end if no LATER layer wrote
+    // the same buffer. Checking the rest compared goldens against whatever
+    // overwrote them and reported ~1.1M "mismatches" that were pure
+    // artefact (the giveaway: the reported `got` bytes cycled between just
+    // two repeating sequences -- the two surviving ping-pong buffers being
+    // re-read for every layer). Skip those explicitly and say so, rather
+    // than drowning a real regression in noise.
+    function automatic bit survives_to_end(input int li, input int n);
+        survives_to_end = 1'b1;
+        for (int lj = li + 1; lj < n; lj++)
+            if (desc_field(lj, 11) == desc_field(li, 11))
+                survives_to_end = 1'b0;
+    endfunction
+
     task automatic check_layer(input int li);
         int fd;
         logic [7:0] gbyte;
@@ -131,7 +147,11 @@ module tb_domofon_cnn_engine_realsface_full;
         endcase
         cpad = ((out_c + 31) / 32) * 32;
 
-        fname = $sformatf("layer%02d_out.bin", li);
+        // Questa renders %02d SPACE-padded ("layer 0_out.bin"), so every
+        // single-digit layer silently failed to open and went unchecked --
+        // L00..L09 produced "ERROR: cannot open" instead of a comparison.
+        fname = (li < 10) ? $sformatf("layer0%0d_out.bin", li)
+                          : $sformatf("layer%0d_out.bin", li);
         fd = $fopen(fname, "rb");
         if (fd == 0) begin
             $display("ERROR: cannot open %s", fname);
@@ -161,7 +181,11 @@ module tb_domofon_cnn_engine_realsface_full;
 
     task automatic check_fc(input int li);
         int fd;
-        logic [7:0] gbyte4 [4];
+        // four SCALARS, not an unpacked array: $fread(arr[0], fd) returned 0
+        // in Questa, so this loop never executed a single iteration and the
+        // FC check reported "checked 0 channels" -- i.e. the whole raw/FC
+        // output path was silently unverified by this testbench.
+        logic [7:0] b0, b1, b2, b3;
         int addr;
         logic signed [31:0] got, want;
         int mismatches;
@@ -173,11 +197,11 @@ module tb_domofon_cnn_engine_realsface_full;
         end
         addr = 0;
         mismatches = 0;
-        while ($fread(gbyte4[0], fd) == 1) begin
-            void'($fread(gbyte4[1], fd));
-            void'($fread(gbyte4[2], fd));
-            void'($fread(gbyte4[3], fd));
-            want = {gbyte4[3], gbyte4[2], gbyte4[1], gbyte4[0]};
+        while ($fread(b0, fd) == 1) begin
+            void'($fread(b1, fd));
+            void'($fread(b2, fd));
+            void'($fread(b3, fd));
+            want = {b3, b2, b1, b0};
             got  = mem[(BUF_OUT + addr*4) >> 5][((BUF_OUT+addr*4) % 32)*8 +: 32];
             if (got !== want) begin
                 if (mismatches < 10)
@@ -247,9 +271,21 @@ module tb_domofon_cnn_engine_realsface_full;
 
         repeat (5) @(posedge clk);
 
-        for (int li = 0; li < n_layers; li++) begin
-            if (desc_field(li, 0) == 2) check_fc(li);
-            else                        check_layer(li);
+        begin
+            int n_checked = 0, n_skipped = 0;
+            for (int li = 0; li < n_layers; li++) begin
+                if (desc_field(li, 0) == 2) begin
+                    check_fc(li);
+                    n_checked++;
+                end else if (survives_to_end(li, n_layers)) begin
+                    check_layer(li);
+                    n_checked++;
+                end else begin
+                    n_skipped++;
+                end
+            end
+            $display("coverage: %0d layers checked, %0d skipped (buffer reused by a later layer)",
+                      n_checked, n_skipped);
         end
 
         if (errors == 0) $display("FULL SFACE NETWORK TEST PASS");

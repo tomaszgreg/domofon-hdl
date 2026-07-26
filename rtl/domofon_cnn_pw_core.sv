@@ -25,6 +25,18 @@
 // worst violator -- matching the general rule and the DW core's identical
 // treatment of its acc32-drain feed.
 //
+// ROUTING FIX (2026-07-26): acc[] is no longer a [16][MaxPix] register
+// array in this module -- it lives inside each MAC lane as inferred 1R1W
+// memory (see pw_mac_lane.sv for why: 8192 flip-flops with per-lane 16:1
+// read muxes were the congested nodes Quartus named in two consecutive
+// failed builds, at 97% AND at 86% ALM). Three consequences here:
+//   - the lanes' `clear` port is gone; the first accumulation of each oc
+//     tile overwrites its slot instead (a0_first/s1_first tag it),
+//   - the drain can no longer read acc[] combinationally, so it borrows
+//     the lanes' single read port via drain_rd_r/dpix -> lane_q[],
+//   - that read is registered, so both drain feeds (requant and raw)
+//     gained one pipeline stage (D0) ahead of their existing ones.
+//
 // The caller (TB today, layer sequencer next) must:
 //  - write the pixel-block activations into the block SRAM (32B words,
 //    word index = pixel * cfg_in_tiles + ic_tile, NHWC),
@@ -112,6 +124,10 @@ module domofon_cnn_pw_core #(
     logic [96:0] par_q;
     logic [4:0]  pl;             // par_cur load counter (declared early for par_raddr)
     logic [6:0]  oct;            // (declared here so par_raddr can use it)
+    logic [5:0]  dpix;           // drain pixel -- also the acc[] read address the
+                                 // MAC lanes borrow during S_DRAIN, so it has to
+                                 // exist before the lane instantiation below
+    logic [4:0]  dlane;          // drain lane 0..15 (int8 inner, raw outer)
     // combinational read address so par_q has exactly one cycle of latency
     wire [9:0]   par_raddr = 10'(32'(oct) * 32'd16 + 32'(pl));
     always_ff @(posedge clk) begin
@@ -218,11 +234,18 @@ module domofon_cnn_pw_core #(
     logic         a0_kk;
     logic [10:0]  a0_addr;
     logic         a0_comp_sel;
+    logic         a0_first;
     always_ff @(posedge clk) begin
         a0_valid <= a_step;
         a0_pix   <= pix;
         a0_kk    <= kk;
         a0_addr  <= 11'((32'(pix) * 32'(cfg_in_tiles)) + 32'(ict));
+        // First accumulation into this pix slot for the current oc tile:
+        // the MAC lane overwrites instead of adding, which is what let
+        // acc[] drop its whole-array `clear` and become inferable memory
+        // (see pw_mac_lane.sv header). Sampled from the same live counters
+        // as a0_addr, so it tags exactly the issue it belongs to.
+        a0_first <= (ict == 12'd0) && (kk == 1'b0);
         // tag wb_comp_sel alongside the other stage-A0 fields: on the last
         // issue of a tile (pix==n_pix-1 && kk==1), the FSM flips
         // wb_comp_sel in this SAME cycle (visible next cycle) -- stage A1
@@ -238,12 +261,14 @@ module domofon_cnn_pw_core #(
     logic         s1_valid;
     logic [5:0]   s1_pix;
     logic         s1_kk;
+    logic         s1_first;
     logic [127:0] s1_w [16];
     logic [255:0] s1_act;
     always_ff @(posedge clk) begin
         s1_valid <= a0_valid;
         s1_pix   <= a0_pix;
         s1_kk    <= a0_kk;
+        s1_first <= a0_first;
         for (int l = 0; l < 16; l++)
             s1_w[l] <= wbuf[a0_comp_sel][l][a0_kk*128 +: 128];
         s1_act <= act_mem[a0_addr];
@@ -259,18 +284,25 @@ module domofon_cnn_pw_core #(
         end
     endgenerate
 
-    // clear is a high-fanout control signal (128 acc registers: 16 lanes x
-    // MaxPix slots each) -- the live "state==S_IDLE||state==S_WAIT" decode
-    // was the design's worst path (0.034ns slack at 310MHz), state fanning
-    // out combinationally to every one of those registers in one cycle.
-    // Registering it costs nothing functionally: S_IDLE/S_WAIT each persist
-    // for many cycles before any real MAC issue could land (the pipe needs
-    // ~8 cycles from a_step to a write), so being 1 cycle late is safe --
-    // unlike DW core's rows_ok, there's no tight single-cycle boundary here.
-    logic clear_r;
-    always_ff @(posedge clk) clear_r <= (state == S_IDLE || state == S_WAIT);
+    // acc[] now lives in per-lane 1R1W memory (see pw_mac_lane.sv header:
+    // the old whole-array `clear` was the one thing keeping 8192 flip-flops
+    // alive, and those flip-flops were the nodes Quartus named in two
+    // consecutive routing failures). The drain borrows that single read
+    // port instead of reading the array combinationally.
+    //
+    // drain_rd is registered for the same reason `clear` was: it fans out
+    // to 16 lanes' read-address muxes, and a live state decode doing that
+    // combinationally was previously the design's worst path. Being one
+    // cycle late is handled by asserting it from LATE S_FLUSH rather than
+    // at S_DRAIN's first cycle: the MAC pipe's last read lands at S_FLUSH
+    // pl==6 (8 cycles after the final a_step), so pl>=12 leaves a 6-cycle
+    // margin before the read port is stolen, and drain_rd is already high
+    // when S_DRAIN starts presenting real addresses.
+    logic drain_rd_r;
+    always_ff @(posedge clk)
+        drain_rd_r <= (state == S_FLUSH && pl >= 5'd12) || (state == S_DRAIN);
 
-    logic signed [31:0] acc [16][MaxPix];
+    logic signed [31:0] lane_q [16];    // per-lane registered acc read data
     generate
         for (genvar gl = 0; gl < 16; gl++) begin : g_lane
             logic signed [7:0] lane_w [16];
@@ -279,10 +311,10 @@ module domofon_cnn_pw_core #(
             end
             domofon_cnn_pw_mac_lane #(.MaxPix(MaxPix)) u_lane (
                 .clk(clk), .rst_n(rst_n),
-                .clear(clear_r),
-                .valid(s1_valid), .pix(s1_pix[4:0]),
+                .valid(s1_valid), .first(s1_first), .pix(s1_pix[4:0]),
                 .w(lane_w), .a(shared_a),
-                .acc(acc[gl])
+                .drain_rd(drain_rd_r), .rd_pix(dpix[4:0]),
+                .rd_data(lane_q[gl])
             );
         end
     endgenerate
@@ -290,8 +322,8 @@ module domofon_cnn_pw_core #(
     // ------------------------------------------------------------------
     // drain / requant
     // ------------------------------------------------------------------
-    logic [5:0] dpix;               // drain pixel (int8 + raw)
-    logic [4:0] dlane;              // drain lane 0..15 (int8 inner, raw outer)
+    // (dpix / dlane are declared up with pl/oct -- the MAC lanes need dpix
+    // as their borrowed acc[] read address)
 
     // EXPERIMENT (2026-07-25): int8 drain parallelized 1 -> 4 lanes/cycle.
     // The serial 1-value/cycle drain was ~7M cycles across the whole
@@ -304,6 +336,23 @@ module domofon_cnn_pw_core #(
     // instead of the old 16:1 full-lane select.
     wire         rq_issue = (state == S_DRAIN) && !cfg_raw_out;
 
+    // Stage D0 (new with acc[]-in-memory): dpix is presented to the lane
+    // RAMs' read port THIS cycle and their registered read data lands the
+    // next one, so the whole drain feed gains one stage. The tags ride
+    // through D0 alongside, so D1 pairs each lane_q value with the dlane/
+    // dpix/oct that actually produced it -- reading the live counters at D1
+    // would be off by one cycle now.
+    logic        rq_issue_d0;
+    logic [4:0]  lane_d0;
+    logic [5:0]  pix_d0;
+    logic [6:0]  oct_d0;
+    always_ff @(posedge clk) begin
+        rq_issue_d0 <= rq_issue;
+        lane_d0     <= dlane;
+        pix_d0      <= dpix;
+        oct_d0      <= oct;
+    end
+
     logic        rq_issue_d;
     logic [4:0]  lane_d [8];         // BASE lane of the group (0,4,8,12)
     logic [96:0] rq_par_d [4];
@@ -311,14 +360,14 @@ module domofon_cnn_pw_core #(
     logic [5:0]  pix_d [8];
     logic [6:0]  oct_d [8];
     always_ff @(posedge clk) begin
-        rq_issue_d <= rq_issue;
-        lane_d[0]  <= dlane;
+        rq_issue_d <= rq_issue_d0;
+        lane_d[0]  <= lane_d0;
         for (int j = 0; j < 4; j++) begin
-            rq_par_d[j] <= par_cur[{dlane[3:2], 2'(j)}];
-            rq_mac_d[j] <= acc[{dlane[3:2], 2'(j)}][dpix];
+            rq_par_d[j] <= par_cur[{lane_d0[3:2], 2'(j)}];
+            rq_mac_d[j] <= lane_q[{lane_d0[3:2], 2'(j)}];
         end
-        pix_d[0]   <= dpix;
-        oct_d[0]   <= oct;
+        pix_d[0]   <= pix_d0;
+        oct_d[0]   <= oct_d0;
         for (int i = 1; i < 8; i++) begin
             lane_d[i] <= lane_d[i-1];
             pix_d[i]  <= pix_d[i-1];
@@ -351,6 +400,19 @@ module domofon_cnn_pw_core #(
     // raw (FC) output path: same proactive fix as requant's bias add --
     // register the selected acc/bias one stage before adding them, rather
     // than combining the index read with the add in one cycle.
+    // Same extra D0 stage as the requant feed: the lane RAM read data for
+    // dpix only exists one cycle after dpix was presented.
+    logic        raw_v0;
+    logic [5:0]  raw_pix0;
+    logic [4:0]  raw_lane0;
+    logic [6:0]  raw_oct0;
+    always_ff @(posedge clk) begin
+        raw_v0    <= (state == S_DRAIN) && cfg_raw_out;
+        raw_pix0  <= dpix;
+        raw_lane0 <= dlane;
+        raw_oct0  <= oct;
+    end
+
     logic        raw_v1;
     logic signed [31:0] raw_acc1;
     logic signed [31:0] raw_bias1;
@@ -358,12 +420,12 @@ module domofon_cnn_pw_core #(
     logic [4:0]  raw_lane1;
     logic [6:0]  raw_oct1;
     always_ff @(posedge clk) begin
-        raw_v1    <= (state == S_DRAIN) && cfg_raw_out;
-        raw_acc1  <= acc[dlane[3:0]][dpix];
-        raw_bias1 <= signed'(par_cur[dlane[3:0]][96:65]);
-        raw_pix1  <= dpix;
-        raw_lane1 <= dlane;
-        raw_oct1  <= oct;
+        raw_v1    <= raw_v0;
+        raw_acc1  <= lane_q[raw_lane0[3:0]];
+        raw_bias1 <= signed'(par_cur[raw_lane0[3:0]][96:65]);
+        raw_pix1  <= raw_pix0;
+        raw_lane1 <= raw_lane0;
+        raw_oct1  <= raw_oct0;
     end
 
     logic        raw_valid;
@@ -371,6 +433,18 @@ module domofon_cnn_pw_core #(
     logic [5:0]  raw_pix;
     logic [4:0]  raw_lane;
     logic [6:0]  raw_oct;
+
+    // The raw/FC drain trails S_DRAIN in its own registers. Before the
+    // acc[]-in-memory change that trail was 2 stages against S_WAIT+S_DONE's
+    // 2-3 cycles, so `done` happened to land after the final FC word -- by
+    // luck, not by construction (the old comment here explicitly said this
+    // path "trails independently" and needed no gate). Adding the D0 stage
+    // for the RAM read tipped that over: done now fires one cycle BEFORE
+    // the last raw beat, which for the last block of an FC layer would
+    // drop the final feature value. Gate S_WAIT on the raw pipe being
+    // empty instead of relying on incidental slack. Costs ~3 cycles per oc
+    // tile in raw mode only (128 FC values per inference -- immaterial).
+    wire raw_inflight = raw_v0 || raw_v1 || raw_valid;
 
     // requant pipe occupancy (issue..out): to know when flushed -- 4 bits
     // since it must count up to the full rq_issue->rq_ov latency (8, see
@@ -485,7 +559,10 @@ module domofon_cnn_pw_core #(
                     // par_q into par_cur[pl-1] one cycle later. This 17-cycle
                     // window also comfortably drains the MAC pipe's new
                     // 7-cycle latency (was 4 in v1) before S_DRAIN starts
-                    // reading acc[].
+                    // reading acc[] -- which now matters structurally and
+                    // not just for data freshness: the drain STEALS acc[]'s
+                    // single read port (drain_rd_r, armed at pl>=12), so
+                    // the MAC pipe must be past its last read by then.
                     if (pl != 5'd0)
                         par_cur[pl - 5'd1] <= par_q;
                     if (pl == 5'd16) begin
@@ -511,11 +588,15 @@ module domofon_cnn_pw_core #(
                     end
                 end
                 S_WAIT: begin
-                    // wait for the requant pipe to flush before clearing
-                    // acc; raw mode's own drain path trails independently
-                    // (its own registers, safe regardless of state) so it
-                    // doesn't need this gate.
-                    if (cfg_raw_out || (rq_inflight == 4'd0 && !rq_issue)) begin
+                    // Wait for the drain pipe to flush before the next oc
+                    // tile starts overwriting acc[], and before `done` can
+                    // fire. rq_issue_d0 / raw_v0 are the new pre-RAM-read
+                    // stages: rq_inflight only tracks issue_d -> rq_ov, so
+                    // the D0 stage has to be checked explicitly or the last
+                    // drain read could still be in flight here. See
+                    // raw_inflight above for why raw mode now gates at all.
+                    if (cfg_raw_out ? !raw_inflight
+                                    : (rq_inflight == 4'd0 && !rq_issue && !rq_issue_d0)) begin
                         if (oct == cfg_out_tiles - 7'd1) begin
                             state <= S_DONE;
                         end else begin
