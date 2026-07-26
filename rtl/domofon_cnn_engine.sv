@@ -44,7 +44,7 @@ module domofon_cnn_engine (
     // sequential-stream hint: the next reads will be consecutive 32B words
     // (lets an AXI adapter prefetch in bursts; pure hint, correctness never
     // depends on it)
-    output wire          req_seq_hint,
+    output logic         req_seq_hint,
     input  wire          resp_valid,
     input  wire [255:0]  resp_data,
     // all posted writes have completed (B responses in); the sequencer
@@ -453,20 +453,30 @@ module domofon_cnn_engine (
     } state_e;
     state_e state;
 
-    // Prefetch hint: now unconditionally on. It used to be suppressed for
-    // the DW pixel feed when in_tiles > 1, because that walk is
-    // channel-strided rather than consecutive and the bridge's buffer only
-    // matched strictly-sequential addresses -- so those reads took the
-    // single-beat path at ~50 cycles/beat, which measurement showed was
-    // most of the DW time (L03 7.4ms, L05 6.1ms, L07 3.7ms).
+    // Prefetch hint. Everything the sequencer reads is a consecutive run
+    // except the DW pixel feed, which is channel-strided: consecutive
+    // pixels sit in_cpad bytes apart.
     //
-    // The bridge now matches any beat inside the held 512B window, so a
-    // strided walk still hits (512/in_cpad times per fetch). Even in the
-    // worst case -- in_cpad >= 512, where every access lands in a fresh
-    // window -- a bulk fetch (~34 cycles) beats the single-beat round trip
-    // (~50), and DDR bandwidth is nowhere near the limit (0.09 of 9.9
-    // GB/s), so over-fetching costs nothing that matters here.
-    assign req_seq_hint = 1'b1;
+    // The bridge holds one 512B window and serves any beat inside it, so a
+    // strided walk still hits 512/in_cpad times per fetch. That is a large
+    // win while the stride is small (L03 7.44 -> 3.61ms, L05 6.15 -> 4.86,
+    // L07 3.72 -> 2.38 when this was turned on unconditionally) but turns
+    // into pure overhead once in_cpad reaches the window size, because then
+    // every single access lands in a fresh window and fetches 512B to use
+    // 32 of them.
+    //
+    // That last case was measured, not predicted: turning the hint on
+    // unconditionally REGRESSED every 512-channel DW layer (in_cpad == 512
+    // exactly) by ~0.44ms each -- L13/L15/L17/L19/L21 and L23 -- plus L25
+    // (1024ch, in_cpad 1024) by 0.23ms. Gating on in_cpad < 512 keeps the
+    // win where the stride is small and takes the single-beat path back
+    // where over-fetching costs more than it saves.
+    always_comb begin
+        case (state)
+            D_FEED_RD, D_FEED_PUSH: req_seq_hint = (in_tiles < 32'd16);
+            default:                req_seq_hint = 1'b1;
+        endcase
+    end
 
     // ------------------------------------------------------------------
     // im2col expansion pre-pass (round 4)

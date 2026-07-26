@@ -61,7 +61,7 @@ module domofon_cnn_mem_cdc (
     input  wire  [31:0]  eng_req_wstrb,
     input  wire          eng_req_seq_hint,
     output logic          eng_resp_valid,
-    output logic [255:0]  eng_resp_data,
+    output wire  [255:0]  eng_resp_data,
     output logic          eng_mem_wr_idle,
 
     // ---- axi side (clk_axi domain): wire straight to the shared adapter port ----
@@ -109,7 +109,22 @@ module domofon_cnn_mem_cdc (
     //  - it costs nothing: same 16 entries, the compare just moves from
     //    "== next address" to "same window", and the index becomes a
     //    slice of the address instead of a running counter.
-    logic [255:0] cnn_buf [BurstLen];
+    // The window lives in ONE dual-clock RAM, written a beat at a time from
+    // clk_axi as the burst arrives and read a beat at a time from clk_cnn.
+    //
+    // It used to be two 256-bit x 16 REGISTER arrays -- axi_burst_stage
+    // gathered on clk_axi, then copied wholesale (4096 bits in one cycle)
+    // into cnn_buf on clk_cnn. That cost 5,350 ALMs and 9,155 registers,
+    // 11% of the device, for what is simply a 512-byte buffer; Quartus's
+    // congestion report also put u_mem_cdc among the worst-routed
+    // hierarchies. A RAM removes both arrays AND the wide copy.
+    //
+    // Safe without a second buffer because a gather only ever starts on a
+    // MISS, and on a miss the engine stalls (eng_req_ready low) holding the
+    // same address until the data lands -- so clk_cnn never reads the
+    // window while clk_axi is refilling it. The existing toggle handshake
+    // still gates first access until all BurstLen beats are written.
+    logic [255:0] win_mem [BurstLen];
     logic [31:0]  cnn_buf_base;   // 512B-aligned base of the held window
     logic         cnn_buf_valid;
 
@@ -243,8 +258,14 @@ module domofon_cnn_mem_cdc (
     typedef enum logic [1:0] {AB_IDLE, AB_ISSUE, AB_WAIT} bulk_axi_state_e;
     bulk_axi_state_e bulk_axi_state;
     logic [4:0]   bulk_beat;         // 0..15 while gathering
-    logic [255:0] axi_burst_stage [BurstLen];
     logic         axi_owner_bulk;    // 1 while the bulk FSM drives axi_req_*
+
+    // window RAM write port (clk_axi): one beat per accepted response
+    wire         win_we    = (bulk_axi_state == AB_WAIT) && axi_resp_valid;
+    wire [3:0]   win_waddr = bulk_beat[3:0];
+    always_ff @(posedge clk_axi) begin
+        if (win_we) win_mem[win_waddr] <= axi_resp_data;
+    end
 
     always_ff @(posedge clk_axi or negedge rst_axi_n) begin
         if (!rst_axi_n) begin
@@ -269,7 +290,7 @@ module domofon_cnn_mem_cdc (
                 end
                 AB_WAIT: begin
                     if (axi_resp_valid) begin
-                        axi_burst_stage[bulk_beat] <= axi_resp_data;
+                        // data itself goes to win_mem via the write port above
                         if (bulk_beat == BurstLen[4:0] - 5'd1) begin
                             axi_owner_bulk       <= 1'b0;
                             bulk_data_toggle_axi <= ~bulk_data_toggle_axi;
@@ -358,26 +379,51 @@ module domofon_cnn_mem_cdc (
     // bulk data landing (also refills the buffer, serves beat 0 as this
     // request's answer), or the original single-beat response.
     // ------------------------------------------------------------------
+    // window RAM read port (clk_cnn). On a hit the address is the requested
+    // beat; on the cycle a burst lands it is the beat that originally
+    // missed. Registered read, so data appears the cycle eng_resp_valid
+    // does -- the same relative timing the register array had.
+    wire [3:0] win_raddr = bulk_data_edge_cnn ? bulk_idx_hold : buf_idx;
+    logic [255:0] win_q;
+    always_ff @(posedge clk_cnn) win_q <= win_mem[win_raddr];
+
+    // eng_resp_data can no longer be a register of its own: win_q IS the
+    // registered read, so registering it again would land a cycle late.
+    // A flag says which source this response came from.
+    //
+    // resp_data_hold lives in clk_axi, so it must NOT feed this mux
+    // directly -- eng_resp_data is now a wire, so the clk_axi -> clk_cnn
+    // crossing would land on whatever engine register consumes it and be
+    // timed as a real path (measured: 256 failing endpoints, -6.5ns, one
+    // per data bit). Sample it into clk_cnn here instead, and false-path
+    // THIS register in ghrd_timing.sdc. No latency cost: resp_data_hold is
+    // written when resp_toggle_axi flips and is therefore stable for the
+    // three sync stages before resp_edge_cnn fires.
+    logic [255:0] resp_data_cnn;
+    always_ff @(posedge clk_cnn) resp_data_cnn <= resp_data_hold;
+
+    logic win_src_d;
+    assign eng_resp_data = win_src_d ? win_q : resp_data_cnn;
+
     always_ff @(posedge clk_cnn or negedge rst_cnn_n) begin
         if (!rst_cnn_n) begin
             eng_resp_valid <= 1'b0;
             cnn_buf_valid  <= 1'b0;
+            win_src_d      <= 1'b0;
         end else begin
             eng_resp_valid <= 1'b0;
 
             if (buf_hit) begin
                 eng_resp_valid <= 1'b1;
-                eng_resp_data  <= cnn_buf[buf_idx];
+                win_src_d      <= 1'b1;
             end else if (bulk_data_edge_cnn) begin
-                for (int i = 0; i < BurstLen; i++)
-                    cnn_buf[i] <= axi_burst_stage[i];
                 eng_resp_valid <= 1'b1;
-                eng_resp_data  <= axi_burst_stage[bulk_idx_hold];
+                win_src_d      <= 1'b1;
                 cnn_buf_base   <= bulk_addr_hold;
                 cnn_buf_valid  <= 1'b1;
             end else if (resp_edge_cnn) begin
                 eng_resp_valid <= 1'b1;
-                eng_resp_data  <= resp_data_hold;
+                win_src_d      <= 1'b0;
             end
 
             // write coherency override: always wins (last assignment in
