@@ -53,6 +53,8 @@ module tb_domofon_cnn_dw_core;
 
     int unsigned errors = 0;
     int unsigned checked = 0;
+    // 6x6 + 8x8/2 + 5x7 + 9x9/2 output pixels, 32 channels each
+    localparam int unsigned expected_total = (36 + 16 + 35 + 16) * 32;
 
     // reference requant (matches domofon_cnn_requant.sv exactly)
     function automatic logic signed [7:0] ref_requant(
@@ -193,14 +195,21 @@ module tb_domofon_cnn_dw_core;
         // stride2 + odd in_h can leave the last input row genuinely unread
         // (rows_ok is satisfied without it for the last output row -- see
         // domofon_cnn_dw_core.sv's need_top/rows_ok comment) -- feed_image
-        // would then block forever on a_ready for that trailing row, so
-        // race it against the real completion gate (check_outputs) and
-        // abandon it once that's done rather than waiting for both.
-        fork
+        // would then block forever on a_ready for that trailing row, so it
+        // cannot simply be waited on.
+        //
+        // It used to be raced with join_any + disable fork, which ALSO
+        // killed the checker whenever feed_image happened to finish first.
+        // That made `checked` vary run to run (2208..2368 against 3296
+        // expected) and quietly verified only part of every layer -- the
+        // test passed while checking a subset, which is worse than not
+        // having it. Now only the feeder is abandoned; the checker is the
+        // sole completion gate and always sees every output pixel.
+        fork : feeder
             feed_image(in_w, in_h);
-            check_outputs(out_w, out_h, stride2, in_w, in_h);
-        join_any
-        disable fork;
+        join_none
+        check_outputs(out_w, out_h, stride2, in_w, in_h);
+        disable feeder;
 
         do @(posedge clk); while (!done);
         $display("layer done: in=%0dx%0d stride2=%0d out=%0dx%0d", in_w, in_h, stride2, out_w, out_h);
@@ -220,7 +229,12 @@ module tb_domofon_cnn_dw_core;
         run_one_layer(5, 7, 1'b0, 3);   // non-square, stride 1
         run_one_layer(9, 9, 1'b1, 4);   // stride 2, odd input size
 
-        $display("DW CORE TEST DONE: checked=%0d errors=%0d", checked, errors);
+        $display("DW CORE TEST DONE: checked=%0d (oczekiwane %0d) errors=%0d",
+                  checked, expected_total, errors);
+        if (checked != expected_total) begin
+            $display("DW CORE TEST FAIL: sprawdzono %0d z %0d wartosci", checked, expected_total);
+            errors++;
+        end
         if (errors == 0) $display("DW CORE TEST PASS");
         else              $display("DW CORE TEST FAIL");
         $finish;

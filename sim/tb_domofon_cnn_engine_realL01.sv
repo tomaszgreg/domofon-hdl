@@ -64,8 +64,8 @@ module tb_domofon_cnn_engine_realL01;
     initial begin
         st_name[0]="S_IDLE"; st_name[1]="S_WEIGHTS"; st_name[2]="S_PRIME";
         st_name[3]="S_ROW_LOAD"; st_name[4]="S_ADDR_SETUP"; st_name[5]="S_COL_READ";
-        st_name[6]="S_COL_WAIT"; st_name[7]="S_COMPUTE"; st_name[8]="S_DONE";
-        st_name[9]="(nieuzywany)"; st_name[10]="(nieuzywany)";
+        st_name[6]="S_COL_WAIT"; st_name[7]="S_DONE";
+        st_name[8]="(nieuzywany)"; st_name[9]="(nieuzywany)"; st_name[10]="(nieuzywany)";
         for (int i=0;i<NST;i++) dw_cyc[i]=0;
     end
     always @(posedge clk) if (rst_n) dw_cyc[int'(dut.u_dw.state)]++;
@@ -137,14 +137,16 @@ module tb_domofon_cnn_engine_realL01;
             $display("row_word[0] = %p", dut.u_dw.row_word[0]);
             $display("row_word[1] = %p", dut.u_dw.row_word[1]);
             $display("row_word[2] = %p", dut.u_dw.row_word[2]);
-            $display("row_word_oob[0] = %p", dut.u_dw.row_word_oob[0]);
-            $display("row_word_oob[1] = %p", dut.u_dw.row_word_oob[1]);
-            $display("row_word_oob[2] = %p", dut.u_dw.row_word_oob[2]);
+            // row_word/row_word_oob gained a buffer dimension when the DW
+            // read phase was double-buffered; probe the half being consumed
+            $display("row_word_oob[0] = %p", dut.u_dw.row_word_oob[dut.u_dw.win_rd][0]);
+            $display("row_word_oob[1] = %p", dut.u_dw.row_word_oob[dut.u_dw.win_rd][1]);
+            $display("row_word_oob[2] = %p", dut.u_dw.row_word_oob[dut.u_dw.win_rd][2]);
             // channel 4 byte from each cached word (byte ch*8+:8)
             $display("ch4 bytes: row0={%0d,%0d,%0d} row1={%0d,%0d,%0d} row2={%0d,%0d,%0d}",
-                      $signed(dut.u_dw.row_word[0][0][39:32]), $signed(dut.u_dw.row_word[0][1][39:32]), $signed(dut.u_dw.row_word[0][2][39:32]),
-                      $signed(dut.u_dw.row_word[1][0][39:32]), $signed(dut.u_dw.row_word[1][1][39:32]), $signed(dut.u_dw.row_word[1][2][39:32]),
-                      $signed(dut.u_dw.row_word[2][0][39:32]), $signed(dut.u_dw.row_word[2][1][39:32]), $signed(dut.u_dw.row_word[2][2][39:32]));
+                      $signed(dut.u_dw.row_word[dut.u_dw.win_rd][0][0][39:32]), $signed(dut.u_dw.row_word[dut.u_dw.win_rd][0][1][39:32]), $signed(dut.u_dw.row_word[dut.u_dw.win_rd][0][2][39:32]),
+                      $signed(dut.u_dw.row_word[dut.u_dw.win_rd][1][0][39:32]), $signed(dut.u_dw.row_word[dut.u_dw.win_rd][1][1][39:32]), $signed(dut.u_dw.row_word[dut.u_dw.win_rd][1][2][39:32]),
+                      $signed(dut.u_dw.row_word[dut.u_dw.win_rd][2][0][39:32]), $signed(dut.u_dw.row_word[dut.u_dw.win_rd][2][1][39:32]), $signed(dut.u_dw.row_word[dut.u_dw.win_rd][2][2][39:32]));
             dumped_rowinfo <= 1'b1;
         end
     end

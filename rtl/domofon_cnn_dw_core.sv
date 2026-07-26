@@ -81,8 +81,7 @@ module domofon_cnn_dw_core #(
 
     typedef enum logic [3:0] {
         S_IDLE, S_WEIGHTS, S_PRIME, S_ROW_LOAD,
-        S_ADDR_SETUP, S_COL_READ, S_COL_WAIT,
-        S_COMPUTE, S_DONE
+        S_ADDR_SETUP, S_COL_READ, S_COL_WAIT, S_DONE
     } state_e;
     state_e state;
 
@@ -163,15 +162,54 @@ module domofon_cnn_dw_core #(
         rd_oob_r   <= row_oob[r_cnt] || col_oob[c_cnt];
     end
 
-    logic [255:0] row_word [3][3];  // cached 9 words for this pixel
-    logic         row_word_oob [3][3];
+    // 2026-07-27: the 3x3 window is double-buffered so the read phase for
+    // pixel N+1 runs concurrently with the MAC issues for pixel N. Before
+    // this the two were sequential states of one FSM (13 read + 12 compute
+    // = 25 cycles per pixel); now the loop rate is max(13, 12) = 13.
+    // Each buffer carries the pixel coordinates it belongs to, because
+    // cx/cy belong to the READ side now and run ahead of compute.
+    typedef enum logic [0:0] { C_IDLE, C_RUN } cstate_e;
+    cstate_e cstate;
+
+    // declared up here because the window handshake below references them
+    logic [3:0] wait_cnt;     // fixed read-pipeline wait counter
+    logic       pix_inflight; // any pixel still inside the MAC-lane pipeline
+
+    logic [255:0] row_word     [2][3][3];
+    logic         row_word_oob [2][3][3];
+    logic [7:0]   win_x [2], win_y [2];
+    logic         win_full [2];
+    logic         win_wr, win_rd;
+
     logic [1:0]   rd_r_d, rd_c_d;
     always_ff @(posedge clk) begin
         rd_r_d <= r_cnt;
         rd_c_d <= c_cnt;
         if (rd_valid_r) begin
-            row_word[rd_r_d][rd_c_d]     <= rowbuf_mem[{rd_slot_r, rd_col_r}];
-            row_word_oob[rd_r_d][rd_c_d] <= rd_oob_r;
+            // win_wr is stable here: it only flips at the end of S_COL_WAIT,
+            // 3 cycles after the last S_COL_READ, while writes land 2 cycles
+            // after their read cycle.
+            row_word[win_wr][rd_r_d][rd_c_d]     <= rowbuf_mem[{rd_slot_r, rd_col_r}];
+            row_word_oob[win_wr][rd_r_d][rd_c_d] <= rd_oob_r;
+        end
+    end
+
+    // window handshake in ONE block: set by the read side, cleared by the
+    // compute side. They can never touch the same index in the same cycle
+    // (produce needs !full, consume needs full).
+    // handed over at the end of S_COL_WAIT, but only when the other buffer
+    // is free -- the same condition the read FSM uses to advance, so the two
+    // cannot disagree about whether a window was actually produced.
+    wire win_produce  = (state == S_COL_WAIT) && (wait_cnt == 4'd2) && !win_full[~win_wr];
+    logic win_consume;
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            win_full[0] <= 1'b0; win_full[1] <= 1'b0;
+        end else if (state == S_IDLE) begin
+            win_full[0] <= 1'b0; win_full[1] <= 1'b0;
+        end else begin
+            if (win_produce) win_full[win_wr] <= 1'b1;
+            if (win_consume) win_full[win_rd] <= 1'b0;
         end
     end
 
@@ -194,18 +232,18 @@ module domofon_cnn_dw_core #(
     // group-sliced activation bytes, registered once per (g_cnt,gr_cnt)
     // issue rather than combined combinationally with the lane's multiply
     always_ff @(posedge clk) begin
-        lane_valid <= (state == S_COMPUTE);
-        lane_first <= (state == S_COMPUTE) && (gr_cnt == 2'd0);
-        lane_last  <= (state == S_COMPUTE) && (gr_cnt == 2'd2);
+        lane_valid <= (cstate == C_RUN);
+        lane_first <= (cstate == C_RUN) && (gr_cnt == 2'd0);
+        lane_last  <= (cstate == C_RUN) && (gr_cnt == 2'd2);
         for (int l = 0; l < 8; l++) begin
             automatic int unsigned ch = {g_cnt, l[2:0]}; // 0..31
-            lane_a0[l] <= signed'(row_word[gr_cnt][0][ch*8 +: 8]);
-            lane_a1[l] <= signed'(row_word[gr_cnt][1][ch*8 +: 8]);
-            lane_a2[l] <= signed'(row_word[gr_cnt][2][ch*8 +: 8]);
+            lane_a0[l] <= signed'(row_word[win_rd][gr_cnt][0][ch*8 +: 8]);
+            lane_a1[l] <= signed'(row_word[win_rd][gr_cnt][1][ch*8 +: 8]);
+            lane_a2[l] <= signed'(row_word[win_rd][gr_cnt][2][ch*8 +: 8]);
             lane_w0[l] <= taps[ch][gr_cnt*3 + 0];
             lane_w1[l] <= taps[ch][gr_cnt*3 + 1];
             lane_w2[l] <= taps[ch][gr_cnt*3 + 2];
-            lane_oob[l] <= {row_word_oob[gr_cnt][2], row_word_oob[gr_cnt][1], row_word_oob[gr_cnt][0]};
+            lane_oob[l] <= {row_word_oob[win_rd][gr_cnt][2], row_word_oob[win_rd][gr_cnt][1], row_word_oob[win_rd][gr_cnt][0]};
         end
     end
 
@@ -335,10 +373,15 @@ module domofon_cnn_dw_core #(
             // A pixel retiring always hands its buffer over and flips the
             // lanes to the other one, whether or not the drain can start
             // right now.
-            if (pixel_acc_done) begin
-                done_buf   <= wbuf_d[4];
-                acc_wr_buf <= ~wbuf_d[4];
-            end
+            // The lanes move to the other acc32 half as soon as a pixel is
+            // fully ISSUED, not when it retires. wbuf_d carries the correct
+            // (old) buffer alongside the results still in the lane pipeline,
+            // so the two pixels overlap safely -- and the compute FSM no
+            // longer has to wait ~5 cycles for a retirement before starting
+            // the next pixel, which is what was costing 5 of every 18 cycles
+            // once the read phase stopped being the serial bottleneck.
+            if (win_consume)   acc_wr_buf <= ~acc_wr_buf;
+            if (pixel_acc_done) done_buf  <= wbuf_d[4];
 
             // drain_pending is a latch, not a bet on timing: without it, a
             // retirement landing while the drain was still busy would be
@@ -365,11 +408,13 @@ module domofon_cnn_dw_core #(
         end
     end
 
-    // (acc_x/acc_y declared above with the buffer selects)
+    // (acc_x/acc_y declared above with the buffer selects) -- taken from the
+    // window's own tag, not from cx/cy, which now belong to the read side
+    // and run up to one pixel ahead.
     always_ff @(posedge clk) begin
-        if (state == S_ADDR_SETUP) begin
-            acc_x[acc_wr_buf] <= cx;
-            acc_y[acc_wr_buf] <= cy;
+        if (cstate == C_IDLE && win_full[win_rd]) begin
+            acc_x[acc_wr_buf] <= win_x[win_rd];
+            acc_y[acc_wr_buf] <= win_y[win_rd];
         end
     end
 
@@ -455,20 +500,67 @@ module domofon_cnn_dw_core #(
     // constants of the design, not data-dependent, so plain counters are
     // fine here -- not the kind of runtime-index-into-arithmetic pattern
     // the general rule is about)
-    logic [3:0] wait_cnt;
 
     // One pixel at a time inside the MAC-lane pipeline. The next pixel's
     // read phase (13 cycles) always covers the lanes' 5-cycle drain, so
     // this gate never actually stalls today -- it is here so that stops
     // being something the design DEPENDS on. Set when a pixel's last
     // issue leaves S_COMPUTE, cleared when that pixel retires into acc32.
-    logic pix_inflight;
+    // No longer gates the compute FSM (see acc_wr_buf above) -- kept purely
+    // so S_DONE can tell whether a pixel is still inside the lane pipeline.
+    // Counts issued-but-not-retired pixels; 2 can overlap now.
+    logic [1:0] pix_inflight_cnt;
     always_ff @(posedge clk or negedge rst_n) begin
-        if (!rst_n)                    pix_inflight <= 1'b0;
-        else if (state == S_IDLE)      pix_inflight <= 1'b0;
-        else if (pixel_acc_done)       pix_inflight <= 1'b0;
-        else if (state == S_COMPUTE && gr_cnt == 2'd2 && g_cnt == 2'd3)
-                                       pix_inflight <= 1'b1;
+        if (!rst_n)               pix_inflight_cnt <= '0;
+        else if (state == S_IDLE) pix_inflight_cnt <= '0;
+        else begin
+            unique case ({win_consume, pixel_acc_done})
+                2'b10: pix_inflight_cnt <= pix_inflight_cnt + 2'd1;
+                2'b01: pix_inflight_cnt <= pix_inflight_cnt - 2'd1;
+                default: ;
+            endcase
+        end
+    end
+    assign pix_inflight = (pix_inflight_cnt != 2'd0);
+
+    // ------------------------------------------------------------------
+    // compute FSM -- consumes filled windows, independent of the read side
+    // ------------------------------------------------------------------
+    assign win_consume = (cstate == C_RUN) && (gr_cnt == 2'd2) && (g_cnt == 2'd3);
+
+    always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            cstate <= C_IDLE;
+            g_cnt  <= '0; gr_cnt <= '0;
+            win_rd <= 1'b0;
+        end else if (state == S_IDLE) begin
+            cstate <= C_IDLE;
+            g_cnt  <= '0; gr_cnt <= '0;
+            win_rd <= 1'b0;
+        end else begin
+            unique case (cstate)
+                C_IDLE: begin
+                    if (win_full[win_rd]) begin
+                        g_cnt <= '0; gr_cnt <= '0;
+                        cstate <= C_RUN;
+                    end
+                end
+                C_RUN: begin
+                    if (gr_cnt == 2'd2) begin
+                        gr_cnt <= '0;
+                        if (g_cnt == 2'd3) begin
+                            win_rd <= ~win_rd;   // window released above
+                            cstate <= C_IDLE;
+                        end else begin
+                            g_cnt <= g_cnt + 2'd1;
+                        end
+                    end else begin
+                        gr_cnt <= gr_cnt + 2'd1;
+                    end
+                end
+                default: cstate <= C_IDLE;
+            endcase
+        end
     end
 
     always_ff @(posedge clk or negedge rst_n) begin
@@ -484,8 +576,10 @@ module domofon_cnn_dw_core #(
             need_top_r <= '0;
             cx <= '0;
             r_cnt <= '0; c_cnt <= '0;
-            g_cnt <= '0; gr_cnt <= '0;
-            wait_cnt <= '0;   // dl now belongs to the drain FSM
+            win_wr <= 1'b0;   // MUST be reset: win_full[~win_wr] with an X
+                              // index evaluates X and deadlocks S_COL_WAIT
+            wait_cnt <= '0;   // dl/g_cnt/gr_cnt belong to the drain and
+                              // compute FSMs now
         end else begin
             done <= 1'b0;
             unique case (state)
@@ -499,6 +593,7 @@ module domofon_cnn_dw_core #(
                         cy <= '0;
                         need_top_r <= '0;
                         cx <= '0;
+                        win_wr <= 1'b0;
                         out_w <= cfg_stride2 ? 8'(cfg_in_w >> 1) : cfg_in_w;
                         out_h <= cfg_stride2 ? 8'(cfg_in_h >> 1) : cfg_in_h;
                         state <= S_WEIGHTS;
@@ -564,25 +659,14 @@ module domofon_cnn_dw_core #(
                 S_COL_WAIT: begin
                     // drain the 2-stage read pipeline (rd_valid_r -> cache
                     // write) before compute starts consuming row_word[][]
+                    // window for this pixel is complete: hand it over and
+                    // move straight on to the next one, provided the other
+                    // buffer is free (win_wr flips here, so check it).
                     if (wait_cnt == 4'd2) begin
-                        if (!pix_inflight) begin
-                            g_cnt <= '0; gr_cnt <= '0;
-                            state <= S_COMPUTE;
-                        end
-                    end else begin
-                        wait_cnt <= wait_cnt + 4'd1;
-                    end
-                end
-                S_COMPUTE: begin
-                    if (gr_cnt == 2'd2) begin
-                        gr_cnt <= '0;
-                        if (g_cnt == 2'd3) begin
-                            // Pixel fully ISSUED (not yet retired -- the
-                            // lanes and the drain finish it concurrently).
-                            // Advance immediately; this is the whole point
-                            // of the change: S_COMPUTE_WAIT(6) + S_DRAIN(8)
-                            // used to sit here doing nothing with the row
-                            // buffer and the MAC array both idle.
+                        if (!win_full[~win_wr]) begin
+                            win_x[win_wr] <= cx;
+                            win_y[win_wr] <= cy;
+                            win_wr <= ~win_wr;
                             if (cx == out_w - 8'd1) begin
                                 cx <= '0;
                                 if (cy == out_h - 8'd1) begin
@@ -596,18 +680,17 @@ module domofon_cnn_dw_core #(
                                 cx <= cx + 8'd1;
                                 state <= S_ADDR_SETUP;
                             end
-                        end else begin
-                            g_cnt <= g_cnt + 2'd1;
                         end
                     end else begin
-                        gr_cnt <= gr_cnt + 2'd1;
+                        wait_cnt <= wait_cnt + 4'd1;
                     end
                 end
                 S_DONE: begin
                     // now also waits for the concurrent drain and for the
                     // last pixel still inside the lane pipeline
                     if (rq_inflight == 4'd0 && !rq_issue && !drain_busy
-                        && !drain_pending && !pix_inflight) begin
+                        && !drain_pending && !pix_inflight
+                        && cstate == C_IDLE && !win_full[0] && !win_full[1]) begin
                         busy  <= 1'b0;
                         done  <= 1'b1;
                         state <= S_IDLE;
