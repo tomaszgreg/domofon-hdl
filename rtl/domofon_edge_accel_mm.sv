@@ -145,6 +145,51 @@ module domofon_edge_accel_mm #(
   localparam logic [5:0] ADDR_CNN_MEM_CMD  = 6'h2a;
   localparam logic [5:0] ADDR_CNN_MEM_RDATA= 6'h2b;
   localparam logic [5:0] ADDR_CNN_WORDS    = 6'h2c;
+
+  // ------------------------------------------------------------------
+  // Build identity / capability advertisement (read-only)
+  // ------------------------------------------------------------------
+  // Added 2026-07-26 after a power-cycle silently reverted the board to a
+  // QSPI bitstream predating the FPGA-side im2col expander while the
+  // software kept calling CNNInferCompact. The engine has no way to say
+  // "I cannot do that", so it happily produced 128 garbage values with
+  // err == nil, the software fallback to CPU SFace never fired, and face
+  // recognition degraded to noise instead of degrading cleanly. There was
+  // also no way to ask the running fabric what it was -- identifying the
+  // loaded bitstream had to be inferred from uptime and timing numbers.
+  //
+  // ADDR_FPGA_ID reads {magic, iface_version}: the magic proves a real
+  // domofon bitstream answered (rather than a floating bus or a foreign
+  // design), the version covers BREAKING CSR-layout changes only.
+  //
+  // ADDR_FPGA_CAPS advertises optional engine features. Adding a feature
+  // sets a new bit and does NOT bump IFACE_VERSION -- old software keeps
+  // working, new software tests the bit it needs. Bump IFACE_VERSION only
+  // when an existing register's meaning or address changes.
+  //
+  // MAINTENANCE RULE: these are hand-maintained constants. Set a CAP bit
+  // in the SAME commit that adds the feature it describes, or the register
+  // becomes a lie that is worse than having no register at all.
+  localparam logic [5:0]  ADDR_FPGA_ID   = 6'h2d;
+  localparam logic [5:0]  ADDR_FPGA_CAPS = 6'h2e;
+
+  localparam logic [15:0] FPGA_ID_MAGIC     = 16'hD0F0;  // "domofon FPGA"
+  localparam logic [15:0] FPGA_IFACE_VERSION = 16'd1;
+
+  // capability bits (ADDR_FPGA_CAPS)
+  localparam int CAP_BIT_CNN_ENGINE   = 0;  // CNN engine + its CSRs present
+  localparam int CAP_BIT_CNN_IM2COL   = 1;  // cfg_bufin[0] triggers FPGA-side
+                                            // 3x3 im2col expansion of a compact
+                                            // 4B/pixel upload (CNNInferCompact)
+  localparam int CAP_BIT_CNN_RAW_FC   = 2;  // raw i32 FC drain path
+  localparam int CAP_BIT_HOUGH_GEN2   = 3;  // BRAM-accumulator Hough voter
+
+  localparam logic [31:0] FPGA_CAPS =
+        (32'd1 << CAP_BIT_CNN_ENGINE)
+      | (32'd1 << CAP_BIT_CNN_IM2COL)
+      | (32'd1 << CAP_BIT_CNN_RAW_FC)
+      | (32'd1 << CAP_BIT_HOUGH_GEN2);
+
   localparam int MAX_WIDTH_LIMIT = (MAX_WIDTH > 65535) ? 65535 : MAX_WIDTH;
 
   logic [31:0] cycle_counter;
@@ -457,6 +502,8 @@ module domofon_edge_accel_mm #(
         ADDR_CNN_MEM_ADDR:  avs_readdata = cnn_mem_addr;
         ADDR_CNN_MEM_RDATA: avs_readdata = cnn_mem_rdata;
         ADDR_CNN_WORDS:     avs_readdata = cnn_words_count;
+        ADDR_FPGA_ID:       avs_readdata = {FPGA_ID_MAGIC, FPGA_IFACE_VERSION};
+        ADDR_FPGA_CAPS:     avs_readdata = FPGA_CAPS;
         default: avs_readdata = 32'd0;
       endcase
     end
