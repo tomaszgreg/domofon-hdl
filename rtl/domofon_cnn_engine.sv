@@ -131,9 +131,12 @@ module domofon_cnn_engine #(
     // ------------------------------------------------------------------
     // current-layer registers
     // ------------------------------------------------------------------
-    logic [1:0]  d_kind;
+    // 3 bits since format v2: kinds 3=maxpool, 4=resize, 5=add joined
+    // 0=pw / 1=dw / 2=fc. Blobs written for v1 leave the upper bit clear.
+    logic [2:0]  d_kind;
     logic [31:0] d_in_c, d_in_h, d_in_w, d_out_c, d_out_h, d_out_w;
     logic [31:0] d_stride, d_waddr, d_paddr, d_src, d_dst;
+    logic [31:0] d_src_off, d_dst_off, d_src2_off;
     logic [31:0] in_cpad, out_cpad, in_tiles, oc_tiles, n_pix_total;
     logic [31:0] cur_src_base, cur_dst_base;
     logic [31:0] n_layers;
@@ -794,7 +797,7 @@ module domofon_cnn_engine #(
                     // rd_addr preset by S_HDR / S_NEXT
                     rd_req <= 1'b1;
                     if (rd_done) begin
-                        d_kind   <= rd_data[0 +: 2];
+                        d_kind   <= rd_data[0 +: 3];
                         d_in_c   <= rd_data[32 +: 32];
                         d_in_h   <= rd_data[64 +: 32];
                         d_in_w   <= rd_data[96 +: 32];
@@ -812,6 +815,12 @@ module domofon_cnn_engine #(
                         d_paddr <= rd_data[32 +: 32];
                         d_src   <= rd_data[64 +: 32];
                         d_dst   <= rd_data[96 +: 32];
+                        // format v2 fields 13/14/15: byte offsets inside the
+                        // selected buffer. v1 blobs carry 0 here, so this is
+                        // backward compatible by construction.
+                        d_src_off  <= rd_data[160 +: 32];
+                        d_dst_off  <= rd_data[192 +: 32];
+                        d_src2_off <= rd_data[224 +: 32];
                         rd_req <= 1'b0;
                         state <= S_DERIVE;
                     end
@@ -838,7 +847,7 @@ module domofon_cnn_engine #(
                     // products a cycle apart instead (dv_icp = lo*dv_ihw +
                     // (hi*dv_ihw << 10), standard base-1024 split -- exact,
                     // not an approximation).
-                    if (d_kind == 2'd2)
+                    if (d_kind == 3'd2)
                         dv_icp_lo <= 32'(d_in_c[9:0] * dv_ihw[19:0]);
                     state <= S_DERIVE1C;
                 end
@@ -848,12 +857,12 @@ module domofon_cnn_engine #(
                     // ~5.4ns -- the multiply's own DSP delay (~3.5ns) plus
                     // the shift/add on top. Give the multiply its own cycle,
                     // pre-shifted, so S_DERIVE2 only has a plain add left.
-                    if (d_kind == 2'd2)
+                    if (d_kind == 3'd2)
                         dv_icp_hi <= 32'(40'(d_in_c[19:10]) * 40'(dv_ihw[19:0]) << 10);
                     state <= S_DERIVE2;
                 end
                 S_DERIVE2: begin       // stage 2: finish icp/npx
-                    if (d_kind == 2'd2) begin
+                    if (d_kind == 3'd2) begin
                         dv_icp <= dv_icp_lo + dv_icp_hi;
                         dv_np  <= 32'd1;
                     end else begin
@@ -875,13 +884,13 @@ module domofon_cnn_engine #(
                     // memory the depth is free -- 32 deep x 32 wide is still
                     // 2 MLABs per lane, the same as 16 deep.
                     n_blocks <= 24'((dv_np + PixBlock - 1) >> PixShift);
-                    cur_src_base <= buf_base(d_src);
-                    cur_dst_base <= buf_base(d_dst);
+                    cur_src_base <= buf_base(d_src) + d_src_off;
+                    cur_dst_base <= buf_base(d_dst) + d_dst_off;
                     in_cpad8 <= dv_icp << PixShift;       // block byte stride
-                    blk_src_base <= buf_base(d_src);      // first block at row 0
+                    blk_src_base <= buf_base(d_src) + d_src_off; // first block at row 0
                     cnt <= '0;
                     par_odd <= 1'b0;
-                    if (d_kind == 2'd1) begin
+                    if (d_kind == 3'd1) begin
                         dw_in_w <= 8'(d_in_w);
                         dw_in_h <= 8'(d_in_h);
                         dw_stride2 <= (d_stride == 32'd2);
@@ -892,7 +901,7 @@ module domofon_cnn_engine #(
                     end else begin
                         pw_in_tiles  <= 12'(dv_icp / 32);
                         pw_out_tiles <= 7'((d_out_c + 15) / 16);
-                        pw_raw <= (d_kind == 2'd2);
+                        pw_raw <= (d_kind == 3'd2);
                         rd_addr <= cfg_blob_base + d_paddr;
                         rd_req <= 1'b1;
                         state <= P_PAR_RD;
