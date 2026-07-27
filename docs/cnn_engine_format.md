@@ -29,7 +29,7 @@ Header (u32, LE):
 
 | idx | pole | opis |
 |-----|------|------|
-| 0 | kind | 0=pointwise(1x1, group=1), 1=depthwise(3x3), 2=fc |
+| 0 | kind | 0=pointwise(1x1, group=1), 1=depthwise(3x3), 2=fc, **3=maxpool 2x2/2, 4=resize nearest 2x, 5=add** |
 | 1 | in_c | |
 | 2 | in_h | |
 | 3 | in_w | |
@@ -42,7 +42,33 @@ Header (u32, LE):
 | 10 | src_sel | 0=buf A, 1=buf B, 2=bufor wejściowy (crop) |
 | 11 | dst_sel | 0=buf A, 1=buf B, 3=bufor wyjściowy (embedding) |
 | 12 | pad | 1 dla dw (padding 1 px zerami W SKALI int8, tj. wartością 0), 0 dla pw/fc |
-| 13-15 | rez. | 0 |
+| 13 | src_off | **v2**: bajtowy offset dodawany do bazy `src_sel` (0 w v1) |
+| 14 | dst_off | **v2**: bajtowy offset dodawany do bazy `dst_sel` (0 w v1) |
+| 15 | src2_off | **v2, tylko kind=5 (add)**: offset drugiego argumentu; jego `sel` = `src_sel` |
+
+### v2 — rozszerzenie pod YuNet (2026-07-27)
+
+SFace jest liniowym łańcuchem nad ping-pongiem A/B, więc `src_sel`/`dst_sel`
+w zupełności wystarczały. YuNet ma piramidę cech: 9 tensorów z więcej niż
+jednym konsumentem i połączenia pomijające, których nie da się ułożyć w dwa
+bufory. Zamiast rozbudowywać tablicę buforów (a więc i CSR-y), deskryptor
+dostaje **bajtowe offsety** — kompilator sam rozmieszcza wszystkie
+aktywacje wewnątrz jednego dużego bufora, znając czasy życia tensorów.
+Adres = `baza(sel) + off`, co po stronie RTL jest jednym dodawaniem.
+
+Nowe rodzaje warstw nie liczą MAC-ów:
+
+| kind | operacja | uwagi |
+|------|----------|-------|
+| 3 | maxpool 2x2, krok 2, bez dopełnienia | wszystkie 4 w YuNecie są tego kształtu; wykorzystuje bufor wierszy rdzenia DW |
+| 4 | resize nearest 2x | czyste adresowanie: piksel wejsciowy trafia w 4 wyjsciowe |
+| 5 | add element-wise | drugi argument przez `src2_off` |
+
+Wejście YuNeta: **640x384**, nie 640x360. Model skaluje w dół 32x (konwolucja
+stride 2 + cztery maxpoole), a 360 przez 32 się nie dzieli -- przy 360
+piramida cech ma niezgodność kształtów (64,45,80) vs (64,44,80) i `cv2.dnn`
+wprost odmawia. `FaceDetectorYN` to dopełnia po cichu i zwraca poprawne
+wykrycia, ale ścieżka FPGA robi to jawnie.
 
 Sekwencer wykonuje deskryptory 0..n_layers-1 i ustawia `done`.
 
