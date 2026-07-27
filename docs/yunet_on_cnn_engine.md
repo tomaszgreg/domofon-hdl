@@ -62,6 +62,32 @@ three cheap primitives plus one descriptor field.
 Sigmoid (6x) sits on the head outputs and can stay on the CPU; the heads
 also feed Transpose/Reshape, which are CPU-side layout work already.
 
+## CORRECTION (2026-07-27, same day)
+
+**The 174% padding figure below is wrong, and so is the recommendation
+built on it.** It came from modelling dense 3x3 convs as "pad the input
+channel count to 32, then multiply by 9" -- which for the 3-channel input
+layer gave 10.7x waste. im2col does not work that way: it expands to
+3*9 = 27 channels and *that* is what gets padded to 32, i.e. 1.19x.
+
+Recomputed with a proper graph walk (`scripts/yunet_lower.py`, which also
+propagates shapes itself because onnx.shape_inference silently drops ~10
+convs at 640x360 -- the old 172.2M real-MAC figure was an undercount):
+
+| | real MACs | padded MACs | overhead |
+|---|---:|---:|---:|
+| YuNet 640x360 | **193.2M** | **255.3M** | **32%** |
+
+At the engine's measured 12.6 M padded-MAC/ms (post-DW-pipelining) that is
+**~20ms**, not the 48-90ms estimated below. Per-layer overhead still
+applies -- 61 engine ops vs SFace's 28, and smaller -- so treat 20ms as the
+compute floor, but tile granularity is NOT the obstacle it was claimed to
+be. The 100% overheads that do exist are on the 16-channel layers padded to
+32, and those layers are cheap.
+
+Everything below this line is kept for the reasoning trail; read the
+numbers in it as superseded.
+
 ## Estimated cost — and why it is a floor, not a prediction
 
 Measured engine throughput on SFace: 672.5M padded-MAC / 61.3ms =
