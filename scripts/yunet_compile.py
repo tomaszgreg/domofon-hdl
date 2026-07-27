@@ -1,0 +1,436 @@
+#!/usr/bin/env python3
+"""YuNet -> CNN engine blob (format v2) + per-layer goldens.
+
+Mirrors sface_compile.py's arithmetic exactly -- same pick_m_shift, same
+per-channel requant, same int8 range -- so the engine's existing requant
+core needs no change. What is new is everything the graph forced:
+
+  * three op kinds with no MACs (maxpool 2x2/2, resize nearest 2x, add),
+  * byte offsets instead of a 4-way buffer select, because YuNet's feature
+    pyramid has 9 multi-consumer tensors that will not fit an A/B ping-pong,
+  * a scale constraint: an element-wise int8 add is only meaningful if both
+    operands share a scale, so the two layers feeding each Add are forced
+    onto a common output scale rather than each picking its own.
+
+Input is 640x384. YuNet downsamples 32x and 360 (what the CPU path gets
+after resizing a 16:9 frame to width 640) is not divisible by 32 -- at that
+height the pyramid mismatches and cv2.dnn refuses. See
+docs/cnn_engine_format.md §v2.
+
+Usage:
+  yunet_compile.py --model <onnx> --out yunet_blob.bin [--golden DIR]
+                   [--h 384 --w 640] [--calib IMG ...]
+"""
+
+import argparse
+import os
+import struct
+import sys
+
+import numpy as np
+import onnx
+from onnx import numpy_helper
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from yunet_lower import (lower, KIND_PW, KIND_DW, KIND_MAXPOOL, KIND_RESIZE,
+                         KIND_ADD, KIND_NAME, buf_bytes)
+from yunet_ref import conv2d, maxpool2x2, resize_nearest2x, attr
+
+CIN_TILE, COUT_TILE = 32, 16
+INT8_MAX = 127
+
+
+def ceil_to(x, m):
+    return ((x + m - 1) // m) * m
+
+
+def pick_m_shift(r, signed=False):
+    """Identical to sface_compile.pick_m_shift -- the engine's requant core
+    expects exactly this (m, shift) encoding."""
+    sign = -1 if r < 0 else 1
+    r = abs(r)
+    if r < 2.0 ** -40:
+        return 0, 1
+    shift = 0
+    while r * (1 << shift) < (1 << 14):
+        shift += 1
+        if shift > 46:
+            return 0, 1
+    m = int(round(r * (1 << shift)))
+    if m >= (1 << 15):
+        m //= 2
+        shift -= 1
+    assert (1 << 13) <= m < (1 << 15) and shift >= 1, (r, m, shift)
+    if sign < 0:
+        assert signed
+        m = -m
+    return m, shift
+
+
+# ----------------------------------------------------------------------
+# fp32 pass over the LOWERED op list, collecting per-tensor ranges
+# ----------------------------------------------------------------------
+def fp_forward(model_path, ops, x, ranges=None):
+    g = onnx.load(model_path).graph
+    inits = {i.name: numpy_helper.to_array(i) for i in g.initializer}
+    vals = {ops[0]["src"]: x}
+
+    for o in ops:
+        if o["kind"] in (KIND_PW, KIND_DW):
+            n = o["node"]
+            W = inits[n.input[1]].astype(np.float32)
+            b = (inits[n.input[2]].astype(np.float32) if len(n.input) > 2
+                 else np.zeros(W.shape[0], np.float32))
+            pads = attr(n, "pads", [0, 0, 0, 0])
+            grp = attr(n, "group", 1) or 1
+            y = conv2d(vals[o["src"]], W, b, o["stride"], pads[0], grp)
+            if o.get("relu"):
+                y = np.maximum(y, 0)
+        elif o["kind"] == KIND_MAXPOOL:
+            y = maxpool2x2(vals[o["src"]])
+        elif o["kind"] == KIND_RESIZE:
+            y = resize_nearest2x(vals[o["src"]])
+        elif o["kind"] == KIND_ADD:
+            y = vals[o["src"]] + vals[o["src2"]]
+        else:
+            raise NotImplementedError(o["kind"])
+        vals[o["dst"]] = y
+        if ranges is not None:
+            r = float(np.abs(y).max())
+            ranges[o["dst"]] = max(ranges.get(o["dst"], 0.0), r)
+    return vals
+
+
+# ----------------------------------------------------------------------
+# scale assignment, with the Add constraint
+# ----------------------------------------------------------------------
+def assign_scales(ops, ranges, in_scale):
+    """scale[tensor] = value of one int8 step.
+
+    An element-wise int8 add is only meaningful if both operands share a
+    scale, so each Add unifies its two producers onto max(range) -- pushed
+    back into the producing layers' requant rather than fixed up at add time.
+    """
+    scale = {ops[0]["src"]: in_scale}
+    for o in ops:
+        scale[o["dst"]] = ranges[o["dst"]] / INT8_MAX
+
+    # unify per Add: both inputs and the output share one scale
+    for o in ops:
+        if o["kind"] != KIND_ADD:
+            continue
+        group = [o["src"], o["src2"], o["dst"]]
+        s = max(scale[t] for t in group)
+        for t in group:
+            scale[t] = s
+
+    # maxpool / resize cannot change scale (max and copy of int8 values)
+    for o in ops:
+        if o["kind"] in (KIND_MAXPOOL, KIND_RESIZE):
+            scale[o["dst"]] = scale[o["src"]]
+    # ...and the Add unification above may have moved a scale that a
+    # maxpool/resize then has to match; iterate until stable
+    for _ in range(len(ops)):
+        changed = False
+        for o in ops:
+            if o["kind"] in (KIND_MAXPOOL, KIND_RESIZE):
+                if scale[o["dst"]] != scale[o["src"]]:
+                    s = max(scale[o["dst"]], scale[o["src"]])
+                    scale[o["dst"]] = scale[o["src"]] = s
+                    changed = True
+            elif o["kind"] == KIND_ADD:
+                s = max(scale[o["src"]], scale[o["src2"]], scale[o["dst"]])
+                for t in (o["src"], o["src2"], o["dst"]):
+                    if scale[t] != s:
+                        scale[t] = s
+                        changed = True
+        if not changed:
+            break
+    else:
+        raise RuntimeError("scale unification did not converge")
+    return scale
+
+
+def quantize(model_path, ops, scale):
+    g = onnx.load(model_path).graph
+    inits = {i.name: numpy_helper.to_array(i) for i in g.initializer}
+    q = []
+    for o in ops:
+        if o["kind"] not in (KIND_PW, KIND_DW):
+            q.append(dict(op=o))
+            continue
+        n = o["node"]
+        W = inits[n.input[1]].astype(np.float64)
+        b = (inits[n.input[2]].astype(np.float64) if len(n.input) > 2
+             else np.zeros(W.shape[0]))
+        s_in, s_out = scale[o["src"]], scale[o["dst"]]
+
+        # per-output-channel weight scale
+        OC = W.shape[0]
+        wmax = np.abs(W.reshape(OC, -1)).max(axis=1)
+        wmax[wmax == 0] = 1e-12
+        s_w = wmax / INT8_MAX
+        Wq = np.clip(np.round(W / s_w.reshape(-1, *([1] * (W.ndim - 1)))),
+                     -INT8_MAX, INT8_MAX).astype(np.int8)
+        bias = np.round(b / (s_in * s_w)).astype(np.int64)
+
+        r = (s_in * s_w) / s_out
+        m_pos, sh_pos, m_neg, sh_neg = [], [], [], []
+        for c in range(OC):
+            mp, sp = pick_m_shift(r[c])
+            m_pos.append(mp); sh_pos.append(sp)
+            if o.get("relu"):
+                m_neg.append(0); sh_neg.append(1)      # ReLU: negatives -> 0
+            else:
+                m_neg.append(mp); sh_neg.append(sp)    # identity
+        q.append(dict(op=o, Wq=Wq, bias=bias,
+                      m_pos=np.array(m_pos), sh_pos=np.array(sh_pos),
+                      m_neg=np.array(m_neg), sh_neg=np.array(sh_neg),
+                      out_scale=s_out))
+    return q
+
+
+def _requant_ch(acc, m, sh):
+    t = acc * m[:, None, None]
+    t = (t + (np.int64(1) << (sh[:, None, None] - 1))) >> sh[:, None, None]
+    return np.clip(t, -INT8_MAX, INT8_MAX)
+
+
+def int_forward(qops, x_q, goldens=None):
+    """Bit-exact integer pipeline, NCHW int64 carriers."""
+    vals = {qops[0]["op"]["src"]: x_q.astype(np.int64)}
+    for L in qops:
+        o = L["op"]
+        x = vals[o["src"]]
+        if o["kind"] == KIND_MAXPOOL:
+            C, H, W = x.shape
+            H2, W2 = H // 2, W // 2
+            y = x[:, :H2 * 2, :W2 * 2].reshape(C, H2, 2, W2, 2).max(axis=(2, 4))
+        elif o["kind"] == KIND_RESIZE:
+            y = np.repeat(np.repeat(x, 2, axis=1), 2, axis=2)
+        elif o["kind"] == KIND_ADD:
+            y = np.clip(x + vals[o["src2"]], -INT8_MAX, INT8_MAX)
+        else:
+            Wq, stride = L["Wq"], o["stride"]
+            n = o["node"]
+            pads = attr(n, "pads", [0, 0, 0, 0])
+            p = pads[0]
+            C, H, W = x.shape
+            if o["kind"] == KIND_DW:
+                xp = np.pad(x, ((0, 0), (p, p), (p, p)))
+                OH, OW = o["ho"], o["wo"]
+                acc = np.zeros((C, OH, OW), dtype=np.int64)
+                Wd = Wq.reshape(C, 3, 3)
+                for kh in range(3):
+                    for kw in range(3):
+                        acc += Wd[:, kh, kw][:, None, None] * \
+                            xp[:, kh:kh + OH * stride:stride, kw:kw + OW * stride:stride]
+            else:
+                OC, ICG, KH, KW = Wq.shape
+                xp = np.pad(x, ((0, 0), (p, p), (p, p))) if p else x
+                OH, OW = o["ho"], o["wo"]
+                cols = np.empty((ICG * KH * KW, OH * OW), dtype=np.int64)
+                idx = 0
+                for c in range(ICG):
+                    for kh in range(KH):
+                        for kw in range(KW):
+                            cols[idx] = xp[c, kh:kh + stride * OH:stride,
+                                           kw:kw + stride * OW:stride].reshape(-1)
+                            idx += 1
+                acc = (Wq.astype(np.int64).reshape(OC, -1) @ cols).reshape(OC, OH, OW)
+            acc += L["bias"][:, None, None]
+            assert np.abs(acc).max() < (1 << 31), f"acc overflow at {o['dst']}"
+            y = np.where(acc >= 0,
+                         _requant_ch(acc, L["m_pos"], L["sh_pos"]),
+                         _requant_ch(acc, L["m_neg"], L["sh_neg"]))
+        vals[o["dst"]] = y
+        if goldens is not None:
+            goldens.append((o["dst"], y.copy()))
+    return vals
+
+
+# ----------------------------------------------------------------------
+# buffer allocation: first-fit over liveness, inside one activation buffer
+# ----------------------------------------------------------------------
+def allocate(ops):
+    last = {}
+    for i, o in enumerate(ops):
+        for k in ("src", "src2"):
+            if o.get(k):
+                last[o[k]] = i
+    for o in ops:
+        last.setdefault(o["dst"], len(ops))
+
+    free = []                       # list of (off, size) holes
+    placed = {}                     # tensor -> (off, size)
+    high = 0
+    live = {}
+    for i, o in enumerate(ops):
+        size = ceil_to(buf_bytes(o["co"], o["ho"], o["wo"]), 64)
+        off = None
+        for j, (fo, fs) in enumerate(free):
+            if fs >= size:
+                off = fo
+                if fs > size:
+                    free[j] = (fo + size, fs - size)
+                else:
+                    free.pop(j)
+                break
+        if off is None:
+            off, high = high, high + size
+        placed[o["dst"]] = (off, size)
+        live[o["dst"]] = i
+        for t in list(live):
+            if last.get(t, -1) <= i and t != o["dst"]:
+                free.append(placed[t])
+                del live[t]
+        free.sort()
+    return placed, high
+
+
+def emit_blob(qops, placed, in_scale, act_bytes, in_c, in_h, in_w, out_names):
+    payload = bytearray()
+
+    def align(n):
+        while len(payload) % n:
+            payload.append(0)
+
+    descs = []
+    for L in qops:
+        o = L["op"]
+        w_addr = p_addr = 0
+        if o["kind"] in (KIND_PW, KIND_DW):
+            align(64)
+            w_addr = len(payload)
+            if o["kind"] == KIND_DW:
+                C = L["Wq"].shape[0]
+                Wp = np.zeros((C, 16), dtype=np.int8)
+                Wp[:, :9] = L["Wq"].reshape(C, 9)
+                payload.extend(Wp.tobytes())
+            else:
+                # dense 3x3 and 1x1 alike become [OC][IC*KH*KW] in im2col
+                # channel order (ky,kx,c) -- same convention the engine's
+                # expander produces for SFace's first layer
+                OC, ICG, KH, KW = L["Wq"].shape
+                Wm = L["Wq"].transpose(0, 2, 3, 1).reshape(OC, KH * KW * ICG)
+                ocp, icp = ceil_to(OC, COUT_TILE), ceil_to(Wm.shape[1], CIN_TILE)
+                Wp = np.zeros((ocp, icp), dtype=np.int8)
+                Wp[:OC, :Wm.shape[1]] = Wm
+                tiles = Wp.reshape(ocp // COUT_TILE, COUT_TILE,
+                                   icp // CIN_TILE, CIN_TILE).transpose(0, 2, 1, 3)
+                payload.extend(tiles.tobytes())
+            align(64)
+            p_addr = len(payload)
+            for c in range(L["Wq"].shape[0]):
+                payload.extend(struct.pack("<iHhBB6x", int(L["bias"][c]),
+                                           int(L["m_pos"][c]), int(L["m_neg"][c]),
+                                           int(L["sh_pos"][c]), int(L["sh_neg"][c])))
+        descs.append((L, w_addr, p_addr))
+
+    n = len(descs)
+    hdr_and_descs = 64 + n * 64
+    desc_bytes = bytearray()
+    for L, w_addr, p_addr in descs:
+        o = L["op"]
+        src_off = 0 if o["src"] not in placed else placed[o["src"]][0]
+        src_sel = 2 if o["src"] not in placed else 0        # 2 = input buffer
+        dst_off = placed[o["dst"]][0]
+        src2_off = placed[o["src2"]][0] if o.get("src2") else 0
+        kh = 3 if (o["kind"] == KIND_DW or o.get("dense3x3")) else 1
+        pad = 1 if kh == 3 else 0
+        fields = [o["kind"], o["ci"], o["hi"], o["wi"], o["co"], o["ho"], o["wo"],
+                  o["stride"],
+                  (w_addr + hdr_and_descs) if o["kind"] in (KIND_PW, KIND_DW) else 0,
+                  (p_addr + hdr_and_descs) if o["kind"] in (KIND_PW, KIND_DW) else 0,
+                  src_sel, 0, pad, src_off, dst_off, src2_off]
+        desc_bytes.extend(struct.pack("<16I", *fields))
+
+    blob_size = hdr_and_descs + len(payload)
+    header = struct.pack("<4I3II f I 24x",
+                         0x4E4E4344, 2, n, blob_size,
+                         in_c, in_h, in_w, len(out_names),
+                         in_scale, act_bytes)
+    assert len(header) == 64
+    return bytes(header) + bytes(desc_bytes) + bytes(payload)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--golden")
+    ap.add_argument("--h", type=int, default=384)
+    ap.add_argument("--w", type=int, default=640)
+    ap.add_argument("--calib", nargs="*", default=[])
+    args = ap.parse_args()
+
+    ops, _, unsupported = lower(args.model, args.h, args.w)
+    if unsupported:
+        sys.exit(f"nieobslugiwane operacje w backbone: {sorted(set(unsupported))}")
+    print(f"lowered: {len(ops)} operacji silnika przy {args.w}x{args.h}")
+
+    # --- calibration ---
+    import cv2
+    frames = []
+    for p in args.calib:
+        im = cv2.imread(p)
+        if im is None:
+            sys.exit(f"nie wczytano {p}")
+        frames.append(cv2.resize(im, (args.w, args.h)))
+    if not frames:
+        rng = np.random.default_rng(0)
+        for k in range(3):
+            frames.append(rng.integers(0, 256, (args.h, args.w, 3), dtype=np.uint8))
+        print("UWAGA: brak obrazow kalibracyjnych, uzywam szumu -- zakresy beda zle")
+
+    ranges = {}
+    for im in frames:
+        x = im.astype(np.float32).transpose(2, 0, 1)
+        fp_forward(args.model, ops, x, ranges)
+    in_scale = max(float(np.abs(im.astype(np.float32)).max()) for im in frames) / INT8_MAX
+
+    scale = assign_scales(ops, ranges, in_scale)
+    qops = quantize(args.model, ops, scale)
+
+    # --- int8 pass on the first frame, and how far it drifts from fp32 ---
+    x0 = frames[0].astype(np.float32).transpose(2, 0, 1)
+    xq = np.clip(np.round(x0 / in_scale), -INT8_MAX, INT8_MAX).astype(np.int8)
+    goldens = []
+    ivals = int_forward(qops, xq, goldens)
+    fvals = fp_forward(args.model, ops, x0)
+
+    print(f"\n{'op':>3} {'kind':8} {'ksztalt':>16} {'cos':>7}")
+    worst = 1.0
+    for i, (name, y) in enumerate(goldens):
+        f = fvals[name].reshape(-1).astype(np.float64)
+        q = y.reshape(-1).astype(np.float64) * scale[name]
+        c = float(f @ q / (np.linalg.norm(f) * np.linalg.norm(q) + 1e-12))
+        worst = min(worst, c)
+        if i < 6 or i >= len(goldens) - 4:
+            print(f"{i:3d} {KIND_NAME[ops[i]['kind']]:8s} {str(y.shape):>16} {c:7.4f}")
+    print(f"\nnajgorsze cos(fp32, int8) w backbone: {worst:.4f}")
+
+    placed, act_bytes = allocate(ops)
+    print(f"bufor aktywacji: {act_bytes/1024:.0f} KB, {len(placed)} tensorow")
+
+    blob = emit_blob(qops, placed, in_scale, act_bytes, 3, args.h, args.w,
+                     [o["dst"] for o in ops[-1:]])
+    with open(args.out, "wb") as f:
+        f.write(blob)
+    print(f"blob: {args.out}, {len(blob)} bajtow, {len(ops)} deskryptorow")
+
+    if args.golden:
+        os.makedirs(args.golden, exist_ok=True)
+        xq.transpose(1, 2, 0).astype(np.int8).tofile(
+            os.path.join(args.golden, "input_int8.bin"))
+        for i, (name, y) in enumerate(goldens):
+            c, h, w = y.shape
+            cp = ceil_to(c, CIN_TILE)
+            g = np.zeros((h, w, cp), dtype=np.int8)
+            g[:, :, :c] = y.transpose(1, 2, 0).astype(np.int8)
+            g.tofile(os.path.join(args.golden, f"layer{i:02d}_out.bin"))
+        print(f"goldeny: {args.golden}/layer00..{len(goldens)-1:02d}_out.bin (NHWC, kanaly do 32)")
+
+
+if __name__ == "__main__":
+    main()
