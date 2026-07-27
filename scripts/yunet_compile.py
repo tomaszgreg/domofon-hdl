@@ -252,7 +252,12 @@ def int_forward(qops, x_q, goldens=None):
 # ----------------------------------------------------------------------
 # buffer allocation: first-fit over liveness, inside one activation buffer
 # ----------------------------------------------------------------------
-def allocate(ops):
+def allocate(ops, reuse=True):
+    """Liveness-based first-fit. reuse=False disables hole reuse so every
+    tensor keeps its own region -- 14.8MB instead of 3.75MB, but then every
+    layer's golden survives to the end and the testbench can check all 61
+    instead of only the last writer of each buffer. Verification mode, not
+    production."""
     last = {}
     for i, o in enumerate(ops):
         for k in ("src", "src2"):
@@ -268,7 +273,7 @@ def allocate(ops):
     for i, o in enumerate(ops):
         size = ceil_to(buf_bytes(o["co"], o["ho"], o["wo"]), 64)
         off = None
-        for j, (fo, fs) in enumerate(free):
+        for j, (fo, fs) in enumerate(free if reuse else []):
             if fs >= size:
                 off = fo
                 if fs > size:
@@ -282,7 +287,8 @@ def allocate(ops):
         live[o["dst"]] = i
         for t in list(live):
             if last.get(t, -1) <= i and t != o["dst"]:
-                free.append(placed[t])
+                if reuse:
+                    free.append(placed[t])
                 del live[t]
         free.sort()
     return placed, high
@@ -337,9 +343,17 @@ def emit_blob(qops, placed, in_scale, act_bytes, in_c, in_h, in_w, out_names):
         dst_off = placed[o["dst"]][0]
         src2_off = placed[o["src2"]][0] if o.get("src2") else 0
         kh = 3 if (o["kind"] == KIND_DW or o.get("dense3x3")) else 1
-        pad = 1 if kh == 3 else 0
-        fields = [o["kind"], o["ci"], o["hi"], o["wi"], o["co"], o["ho"], o["wo"],
-                  o["stride"],
+        # pad only means anything to the DW core; a dense 3x3 lowered to PW
+        # over im2col patches has its padding baked into the expansion
+        pad = 1 if o["kind"] == KIND_DW else 0
+        if o.get("dense3x3"):
+            # already expanded onto the output grid, so the core sees a
+            # 1:1 pointwise layer
+            d_ih, d_iw, d_st = o["ho"], o["wo"], 1
+        else:
+            d_ih, d_iw, d_st = o["hi"], o["wi"], o["stride"]
+        fields = [o["kind"], o["ci"], d_ih, d_iw, o["co"], o["ho"], o["wo"],
+                  d_st,
                   (w_addr + hdr_and_descs) if o["kind"] in (KIND_PW, KIND_DW) else 0,
                   (p_addr + hdr_and_descs) if o["kind"] in (KIND_PW, KIND_DW) else 0,
                   src_sel, 0, pad, src_off, dst_off, src2_off]
@@ -362,6 +376,8 @@ def main():
     ap.add_argument("--h", type=int, default=384)
     ap.add_argument("--w", type=int, default=640)
     ap.add_argument("--calib", nargs="*", default=[])
+    ap.add_argument("--no-buffer-reuse", action="store_true",
+                    help="kazdy tensor dostaje wlasny obszar (14.8MB) -- pozwala testbenchowi sprawdzic wszystkie warstwy zamiast tylko ostatniego zapisu do bufora")
     args = ap.parse_args()
 
     ops, _, unsupported = lower(args.model, args.h, args.w)
@@ -410,7 +426,7 @@ def main():
             print(f"{i:3d} {KIND_NAME[ops[i]['kind']]:8s} {str(y.shape):>16} {c:7.4f}")
     print(f"\nnajgorsze cos(fp32, int8) w backbone: {worst:.4f}")
 
-    placed, act_bytes = allocate(ops)
+    placed, act_bytes = allocate(ops, reuse=not args.no_buffer_reuse)
     print(f"bufor aktywacji: {act_bytes/1024:.0f} KB, {len(placed)} tensorow")
 
     blob = emit_blob(qops, placed, in_scale, act_bytes, 3, args.h, args.w,
@@ -423,6 +439,33 @@ def main():
         os.makedirs(args.golden, exist_ok=True)
         xq.transpose(1, 2, 0).astype(np.int8).tofile(
             os.path.join(args.golden, "input_int8.bin"))
+
+        # im2col-expanded input, NHWC with the 27 (ky,kx,c) channels padded
+        # to 32. The engine's own expander is hardcoded to SFace's 112x112
+        # (XP_W/XP_H in domofon_cnn_engine.sv), so until that is
+        # parameterised the testbench feeds the expanded tensor directly.
+        # NOT how production should work: expanded is 7.9MB at 640x384
+        # against 0.7MB compact, which is exactly why the FPGA-side
+        # expander exists.
+        # im2col is built on the OUTPUT grid, not the input one: the PW core
+        # has no stride -- it consumes activation-buffer pixels 1:1 -- so a
+        # strided dense conv has to be strided here instead. SFace's first
+        # layer is stride 1 so this never came up; YuNet's is stride 2, and
+        # expanding on the input grid produced a 384x640 tensor for a layer
+        # whose golden is 192x320.
+        H, W = args.h, args.w
+        st = ops[0]["stride"]
+        OH, OW = ops[0]["ho"], ops[0]["wo"]
+        pad = np.zeros((3, H + 2, W + 2), dtype=np.int8)
+        pad[:, 1:H + 1, 1:W + 1] = xq
+        exp = np.zeros((OH, OW, 32), dtype=np.int8)
+        for ky in range(3):
+            for kx in range(3):
+                for c in range(3):
+                    exp[:, :, (ky * 3 + kx) * 3 + c] = \
+                        pad[c, ky:ky + st * OH:st, kx:kx + st * OW:st]
+        exp.tofile(os.path.join(args.golden, "input_im2col.bin"))
+        print(f"wejscie im2col: {exp.nbytes/1024/1024:.1f} MB (32 kanaly NHWC)")
         for i, (name, y) in enumerate(goldens):
             c, h, w = y.shape
             cp = ceil_to(c, CIN_TILE)

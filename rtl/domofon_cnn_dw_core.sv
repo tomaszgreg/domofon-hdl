@@ -30,13 +30,19 @@
 `default_nettype none
 
 module domofon_cnn_dw_core #(
-    parameter int MaxW = 112
+    // 112 covered SFace (its widest DW layer is 112px). YuNet's first DW
+    // layer is 320 wide, so the row buffer and every position counter had
+    // to grow: 3 rows x 320 words rounds up to a 1024-deep 256b RAM, 14
+    // M20K against the old 7 -- affordable against the 12 free, with 5 to
+    // spare. Nothing here is inherently limited to 320; it is the widest
+    // YuNet needs at 640x384.
+    parameter int MaxW = 320
 ) (
     input  wire         clk,
     input  wire         rst_n,
 
-    input  wire [7:0]   cfg_in_w,
-    input  wire [7:0]   cfg_in_h,
+    input  wire [9:0]   cfg_in_w,
+    input  wire [9:0]   cfg_in_h,
     input  wire         cfg_stride2,
 
     input  wire         start,
@@ -61,8 +67,8 @@ module domofon_cnn_dw_core #(
     // output pixel stream
     output logic         out_valid,
     output logic [255:0] out_data,
-    output logic [7:0]   out_x,
-    output logic [7:0]   out_y
+    output logic [9:0]   out_x,
+    output logic [9:0]   out_y
 );
 
     // taps: [channel][tap] int8 -- UNCHANGED from v1
@@ -75,9 +81,18 @@ module domofon_cnn_dw_core #(
     end
 
     // 3 row buffers packed into ONE M20K -- UNCHANGED from v1
-    logic [255:0] rowbuf_mem [512];
-    logic [7:0]   fill_x;
-    logic [8:0]   fill_y;
+    // 3 slots x MaxW words, addressed arithmetically rather than by bit
+    // concatenation: {slot, col} would need col to be ceil(log2(MaxW))=9
+    // bits, so 2+9 = 11 address bits = 2048 words = 28 M20K, against the 12
+    // free. slot*MaxW + col fits 3*320 = 960 words in a 1024-deep RAM (14
+    // M20K) and costs a 3-way constant mux, not a multiplier.
+    logic [255:0] rowbuf_mem [1024];
+    function automatic logic [9:0] rb_addr(input logic [1:0] slot,
+                                           input logic [9:0] col);
+        return 10'(slot * MaxW) + col;
+    endfunction
+    logic [9:0]   fill_x;
+    logic [10:0]  fill_y;
 
     typedef enum logic [3:0] {
         S_IDLE, S_WEIGHTS, S_PRIME, S_ROW_LOAD,
@@ -85,9 +100,9 @@ module domofon_cnn_dw_core #(
     } state_e;
     state_e state;
 
-    logic [7:0] out_w, out_h;
-    logic [7:0] cy;
-    logic [7:0] cx;
+    logic [9:0] out_w, out_h;
+    logic [9:0] cy;
+    logic [9:0] cx;
 
     // which input rows are needed for output row cy. Registered rather than
     // a combinational cy-derived wire: that direct fanout (cy -> need_top ->
@@ -98,10 +113,10 @@ module domofon_cnn_dw_core #(
     // value in the SAME cycle -- NOT a generic 1-cycle-lagged copy of cy,
     // which would read stale for exactly the first cycle after cy changes
     // (tried that first; broke bit-exactness at every row boundary).
-    logic [8:0] need_top_r;
-    logic [8:0] in_rows_loaded;
-    wire rows_ok = (in_rows_loaded >= 9'(cfg_in_h)) ||
-                   (in_rows_loaded >= need_top_r + 9'd2);
+    logic [10:0] need_top_r;
+    logic [10:0] in_rows_loaded;
+    wire rows_ok = (in_rows_loaded >= 11'(cfg_in_h)) ||
+                   (in_rows_loaded >= need_top_r + 11'd2);
 
     assign w_ready = (state == S_WEIGHTS);
     assign a_ready = (state == S_PRIME) || (state == S_ROW_LOAD && !rows_ok);
@@ -111,7 +126,7 @@ module domofon_cnn_dw_core #(
 
     // row-buffer fill write -- UNCHANGED from v1 (never a timing violator)
     always_ff @(posedge clk) begin
-        if (do_fill) rowbuf_mem[{fill_slot, fill_x[6:0]}] <= a_data;
+        if (do_fill) rowbuf_mem[rb_addr(fill_slot, fill_x)] <= a_data;
     end
 
     // ------------------------------------------------------------------
@@ -122,7 +137,7 @@ module domofon_cnn_dw_core #(
     // ------------------------------------------------------------------
     logic [1:0] rb_idx_row [3];   // row-buffer slot for kernel row r
     logic       row_oob    [3];   // whole kernel row r is out of bounds (top/bottom)
-    logic [6:0] col_x      [3];   // column for kernel col c
+    logic [9:0] col_x      [3];   // column for kernel col c
     logic       col_oob    [3];   // kernel col c is out of bounds (left/right)
 
     // address-setup is its own state so these are stable registers by the
@@ -131,14 +146,14 @@ module domofon_cnn_dw_core #(
     always_ff @(posedge clk) begin
         if (state == S_ADDR_SETUP) begin
             for (int r = 0; r < 3; r++) begin
-                automatic logic [8:0] iy = need_top_r + 9'(r) - 9'd1;
+                automatic logic [10:0] iy = need_top_r + 11'(r) - 11'd1;
                 rb_idx_row[r] <= 2'(iy % 3);
-                row_oob[r]    <= (iy == 9'h1FF) || (iy >= 9'(cfg_in_h));
+                row_oob[r]    <= (iy == 11'h7FF) || (iy >= 11'(cfg_in_h));
             end
             for (int c = 0; c < 3; c++) begin
-                automatic logic [8:0] ix = ({1'b0, cx} << (cfg_stride2 ? 1 : 0)) + 9'(c) - 9'd1;
-                col_x[c]   <= ix[6:0];
-                col_oob[c] <= (ix == 9'h1FF) || (ix >= 9'(cfg_in_w));
+                automatic logic [11:0] ix = ({2'b0, cx} << (cfg_stride2 ? 1 : 0)) + 12'(c) - 12'd1;
+                col_x[c]   <= ix[9:0];
+                col_oob[c] <= (ix == 12'hFFF) || (ix >= 12'(cfg_in_w));
             end
         end
     end
@@ -152,7 +167,7 @@ module domofon_cnn_dw_core #(
     // ------------------------------------------------------------------
     logic [1:0] r_cnt, c_cnt;
     logic [1:0] rd_slot_r;
-    logic [6:0] rd_col_r;
+    logic [9:0] rd_col_r;
     logic       rd_oob_r;
     logic       rd_valid_r;
     always_ff @(posedge clk) begin
@@ -177,7 +192,7 @@ module domofon_cnn_dw_core #(
 
     logic [255:0] row_word     [2][3][3];
     logic         row_word_oob [2][3][3];
-    logic [7:0]   win_x [2], win_y [2];
+    logic [9:0]   win_x [2], win_y [2];
     logic         win_full [2];
     logic         win_wr, win_rd;
 
@@ -189,7 +204,7 @@ module domofon_cnn_dw_core #(
             // win_wr is stable here: it only flips at the end of S_COL_WAIT,
             // 3 cycles after the last S_COL_READ, while writes land 2 cycles
             // after their read cycle.
-            row_word[win_wr][rd_r_d][rd_c_d]     <= rowbuf_mem[{rd_slot_r, rd_col_r}];
+            row_word[win_wr][rd_r_d][rd_c_d]     <= rowbuf_mem[rb_addr(rd_slot_r, rd_col_r)];
             row_word_oob[win_wr][rd_r_d][rd_c_d] <= rd_oob_r;
         end
     end
@@ -289,7 +304,7 @@ module domofon_cnn_dw_core #(
     // buffer, declared here because wbuf_d below samples acc_wr_buf.
     logic       acc_wr_buf;      // buffer the lanes accumulate into
     logic       acc_rd_buf;      // buffer the drain is reading
-    logic [7:0] acc_x [2], acc_y [2];
+    logic [9:0] acc_x [2], acc_y [2];
 
     logic [1:0] g_done_d [5];
     logic       wbuf_d   [5];    // ktory bufor acc32 obowiazywal przy tym wydaniu
@@ -342,7 +357,7 @@ module domofon_cnn_dw_core #(
     logic        drain_busy;
     logic        drain_pending;
     logic        done_buf;
-    logic [7:0]  drain_x, drain_y;
+    logic [9:0]  drain_x, drain_y;
     wire         rq_issue = drain_busy;
 
     // Which buffer is ready to drain THIS cycle: on a retirement it is the
@@ -431,7 +446,7 @@ module domofon_cnn_dw_core #(
     logic signed [31:0] rq_mac_d [4];
     logic [3:0]  rq_ov;
     logic signed [7:0]  rq_oq [4];
-    logic [7:0] dx_d [8], dy_d [8];
+    logic [9:0] dx_d [8], dy_d [8];
     always_ff @(posedge clk) begin
         rq_issue_d <= rq_issue;
         lane_d[0]  <= dl[4:0];
@@ -594,8 +609,8 @@ module domofon_cnn_dw_core #(
                         need_top_r <= '0;
                         cx <= '0;
                         win_wr <= 1'b0;
-                        out_w <= cfg_stride2 ? 8'(cfg_in_w >> 1) : cfg_in_w;
-                        out_h <= cfg_stride2 ? 8'(cfg_in_h >> 1) : cfg_in_h;
+                        out_w <= cfg_stride2 ? 10'(cfg_in_w >> 1) : cfg_in_w;
+                        out_h <= cfg_stride2 ? 10'(cfg_in_h >> 1) : cfg_in_h;
                         state <= S_WEIGHTS;
                     end
                 end
@@ -615,13 +630,13 @@ module domofon_cnn_dw_core #(
                 end
                 S_PRIME: begin
                     if (a_valid) begin
-                        if (fill_x == cfg_in_w - 8'd1) begin
+                        if (fill_x == cfg_in_w - 10'd1) begin
                             fill_x <= '0;
-                            fill_y <= fill_y + 9'd1;
-                            in_rows_loaded <= in_rows_loaded + 9'd1;
-                            if (in_rows_loaded == 9'd1) state <= S_ADDR_SETUP;
+                            fill_y <= fill_y + 11'd1;
+                            in_rows_loaded <= in_rows_loaded + 11'd1;
+                            if (in_rows_loaded == 11'd1) state <= S_ADDR_SETUP;
                         end else begin
-                            fill_x <= fill_x + 8'd1;
+                            fill_x <= fill_x + 10'd1;
                         end
                     end
                 end
@@ -629,12 +644,12 @@ module domofon_cnn_dw_core #(
                     if (rows_ok) begin
                         state <= S_ADDR_SETUP;
                     end else if (a_valid) begin
-                        if (fill_x == cfg_in_w - 8'd1) begin
+                        if (fill_x == cfg_in_w - 10'd1) begin
                             fill_x <= '0;
-                            fill_y <= fill_y + 9'd1;
-                            in_rows_loaded <= in_rows_loaded + 9'd1;
+                            fill_y <= fill_y + 11'd1;
+                            in_rows_loaded <= in_rows_loaded + 11'd1;
                         end else begin
-                            fill_x <= fill_x + 8'd1;
+                            fill_x <= fill_x + 10'd1;
                         end
                     end
                 end
@@ -667,17 +682,17 @@ module domofon_cnn_dw_core #(
                             win_x[win_wr] <= cx;
                             win_y[win_wr] <= cy;
                             win_wr <= ~win_wr;
-                            if (cx == out_w - 8'd1) begin
+                            if (cx == out_w - 10'd1) begin
                                 cx <= '0;
-                                if (cy == out_h - 8'd1) begin
+                                if (cy == out_h - 10'd1) begin
                                     state <= S_DONE;
                                 end else begin
-                                    cy <= cy + 8'd1;
-                                    need_top_r <= ({1'b0, cy + 8'd1}) << (cfg_stride2 ? 1 : 0);
+                                    cy <= cy + 10'd1;
+                                    need_top_r <= ({1'b0, cy + 10'd1}) << (cfg_stride2 ? 1 : 0);
                                     state <= S_ROW_LOAD;
                                 end
                             end else begin
-                                cx <= cx + 8'd1;
+                                cx <= cx + 10'd1;
                                 state <= S_ADDR_SETUP;
                             end
                         end

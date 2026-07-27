@@ -104,7 +104,10 @@ module domofon_cnn_engine #(
     );
 
     logic         dw_start, dw_busy, dw_done;
-    logic [7:0]   dw_in_w, dw_in_h;
+    // 10 bits since the DW core grew past SFace's 112px ceiling: YuNet's
+    // first depthwise layer is 320 wide, and 8'(320) truncates to 64 --
+    // which is exactly how the first YuNet run hung, at layer 2.
+    logic [9:0]   dw_in_w, dw_in_h;
     logic         dw_stride2;
     logic         dw_w_valid, dw_w_ready;
     logic [255:0] dw_w_data;
@@ -115,7 +118,7 @@ module domofon_cnn_engine #(
     logic [255:0] dw_a_data;
     logic         dw_out_valid;
     logic [255:0] dw_out_data;
-    logic [7:0]   dw_out_x, dw_out_y;
+    logic [9:0]   dw_out_x, dw_out_y;
 
     domofon_cnn_dw_core u_dw (
         .clk(clk), .rst_n(rst_n),
@@ -355,7 +358,14 @@ module domofon_cnn_engine #(
                 c1b_valid <= c1_valid;
                 c1b_mode  <= c1_mode;
                 c1b_data  <= c1_data;
-                c1b_mul   <= (c1_mode == 2'd1) ? c1_gpix : (32'(c1_gpix[13:0]) * 32'(out_cpad[10:0]));
+                // 14 bits capped the pixel index at 16,383 -- fine for
+                // SFace (112x112 = 12,544) but YuNet's first layer has
+                // 192x320 = 61,440, so the index wrapped and later pixels
+                // overwrote earlier ones. Widened to 18 bits (262,143);
+                // the multiply is now 18x11 rather than 14x11, against a
+                // 180MHz clock instead of the 250MHz the original
+                // narrowing was fighting.
+                c1b_mul   <= (c1_mode == 2'd1) ? c1_gpix : (32'(c1_gpix[17:0]) * 32'(out_cpad[10:0]));
                 c1b_oct   <= c1_oct;
                 c1b_fcidx <= c1_fcidx;
 
@@ -985,8 +995,8 @@ module domofon_cnn_engine #(
                         ad_idx <= '0;
                         state <= A_RD0;
                     end else if (d_kind == 3'd1) begin
-                        dw_in_w <= 8'(d_in_w);
-                        dw_in_h <= 8'(d_in_h);
+                        dw_in_w <= 10'(d_in_w);
+                        dw_in_h <= 10'(d_in_h);
                         dw_stride2 <= (d_stride == 32'd2);
                         dw_npix <= 24'(dv_ihw);   // d_in_h*d_in_w, precomputed
                         cur_tile <= '0;
