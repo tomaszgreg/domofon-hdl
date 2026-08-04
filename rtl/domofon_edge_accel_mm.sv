@@ -205,6 +205,7 @@ module domofon_edge_accel_mm #(
   logic        control_enable;
   logic        control_irq_enable;
   logic        control_bgr_order;
+  logic        control_gray_in;   // 1 = source is one Y byte per pixel
   logic        status_busy;
   logic        status_done;
   logic        status_error;
@@ -244,10 +245,49 @@ module domofon_edge_accel_mm #(
                         (cfg_height != 16'd0) &&
                         (cfg_width <= MAX_WIDTH_LIMIT);
 
+  // Gray input mode: the host sends the decoder's Y plane as one byte per
+  // pixel, so a 32-bit beat carries FOUR pixels instead of one. That is 4x
+  // less DMA for the edge/Hough path -- a FullHD frame drops from 8.29MB to
+  // 2.07MB -- and it removes two full-frame CPU conversions, because the Y
+  // plane comes straight out of the I420 the H.264 decoder already produces.
+  //
+  // Each byte is replicated across all three colour channels rather than
+  // bypassing the core's rgb_to_gray. That is exact, not an approximation:
+  // the weights are 77+150+29 = 256, so rgb_to_gray(Y,Y,Y) = 256Y/256 = Y.
+  // A bypass mux would have ADDED logic (the function still has to exist for
+  // the colour path) and would have put a new mux on the pixel datapath.
+  logic [1:0] gray_sel;    // which byte of the current beat is being fed
+  logic [7:0] gray_byte;
+  always_comb begin
+    unique case (gray_sel)
+      2'd0:    gray_byte = ast_in_data[7:0];
+      2'd1:    gray_byte = ast_in_data[15:8];
+      2'd2:    gray_byte = ast_in_data[23:16];
+      default: gray_byte = ast_in_data[31:24];
+    endcase
+  end
+  wire [23:0] stream_in_data = control_gray_in ? {3{gray_byte}}
+                                              : ast_in_data[23:0];
+  // start-of-packet belongs to the beat's FIRST pixel only
+  wire stream_in_sop = ast_in_startofpacket &&
+                       (!control_gray_in || gray_sel == 2'd0);
+
   assign stream_in_valid = ast_in_valid && control_enable && config_valid;
-  assign ast_in_ready = control_enable && config_valid && stream_in_ready;
+  // hold the beat until all four of its pixels have been accepted
+  assign ast_in_ready = control_enable && config_valid && stream_in_ready &&
+                        (!control_gray_in || gray_sel == 2'd3);
   assign frame_start_accept = stream_in_valid && stream_in_ready &&
-                              ast_in_startofpacket;
+                              stream_in_sop;
+
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      gray_sel <= 2'd0;
+    end else if (!control_enable) begin
+      gray_sel <= 2'd0;
+    end else if (control_gray_in && stream_in_valid && stream_in_ready) begin
+      gray_sel <= gray_sel + 2'd1;
+    end
+  end
   assign irq = status_done && control_irq_enable;
 
   domofon_edge_stream_wrapper #(
@@ -269,8 +309,8 @@ module domofon_edge_accel_mm #(
     .cfg_bgr_order(control_bgr_order),
     .in_valid(stream_in_valid),
     .in_ready(stream_in_ready),
-    .in_data(ast_in_data[23:0]),
-    .in_startofpacket(ast_in_startofpacket),
+    .in_data(stream_in_data),
+    .in_startofpacket(stream_in_sop),
     .edge_valid(ast_edge_valid),
     .edge_ready(ast_edge_ready),
     .edge_data(ast_edge_data),
@@ -322,6 +362,7 @@ module domofon_edge_accel_mm #(
       control_enable <= 1'b0;
       control_irq_enable <= 1'b0;
       control_bgr_order <= 1'b1;
+      control_gray_in <= 1'b0;
       status_busy <= 1'b0;
       status_done <= 1'b0;
       status_error <= 1'b0;
@@ -372,6 +413,7 @@ module domofon_edge_accel_mm #(
           ADDR_CONTROL: begin
             control_irq_enable <= avs_writedata[1];
             control_bgr_order <= avs_writedata[2];
+            control_gray_in <= avs_writedata[3];
             if (avs_writedata[0] && config_valid) begin
               control_enable <= 1'b1;
             end else if (!avs_writedata[0]) begin
