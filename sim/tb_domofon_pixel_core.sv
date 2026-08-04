@@ -6,9 +6,7 @@ module tb_domofon_pixel_core;
 
   logic frame_start;
   logic pixel_valid;
-  logic [7:0] pixel_c0;
-  logic [7:0] pixel_c1;
-  logic [7:0] pixel_c2;
+  logic [7:0] pixel_gray;
   logic pixel_ready;
   logic gray_valid;
   logic [7:0] gray_value;
@@ -43,12 +41,9 @@ module tb_domofon_pixel_core;
     .cfg_light_w(16'd5),
     .cfg_light_h(16'd5),
     .cfg_edge_threshold(16'd40),
-    .cfg_bgr_order(1'b0),
     .frame_start(frame_start),
     .pixel_valid(pixel_valid),
-    .pixel_c0(pixel_c0),
-    .pixel_c1(pixel_c1),
-    .pixel_c2(pixel_c2),
+    .pixel_gray(pixel_gray),
     .pixel_ready(pixel_ready),
     .gray_valid(gray_valid),
     .gray_value(gray_value),
@@ -68,9 +63,7 @@ module tb_domofon_pixel_core;
 
   task automatic send_pixel(input logic [7:0] value);
     begin
-      pixel_c0 = value;
-      pixel_c1 = value;
-      pixel_c2 = value;
+      pixel_gray = value;
       pixel_valid = 1'b1;
       @(posedge clk);
       pixel_valid = 1'b0;
@@ -80,9 +73,7 @@ module tb_domofon_pixel_core;
   initial begin
     frame_start = 1'b0;
     pixel_valid = 1'b0;
-    pixel_c0 = '0;
-    pixel_c1 = '0;
-    pixel_c2 = '0;
+    pixel_gray = '0;
 
     repeat (4) @(posedge clk);
     rst_n = 1'b1;

@@ -1,12 +1,11 @@
-// Equivalence test for the gray (1 byte/pixel) input mode.
+// Regression for the Y-plane pixel input (one byte per pixel, four per beat).
 //
-// The same image is pushed through the accelerator twice: once the old way
-// (BGRx, 4 bytes per pixel, the gray value replicated into B/G/R by the host)
-// and once as a bare Y plane (1 byte per pixel, four pixels per 32-bit beat).
-// The two edge maps must come out byte-identical -- rgb_to_gray's weights are
-// 77+150+29 = 256, so rgb_to_gray(Y,Y,Y) is exactly Y, and the only thing
-// under test is the unpacker's handshake: holding each beat until all four of
-// its pixels are accepted, and raising start-of-packet on the first one only.
+// golden_edge.txt was captured from the previous RTL, which took 4 bytes per
+// pixel with the gray value replicated into B/G/R and recovered it with
+// rgb_to_gray. That function is gone; this checks the edge map did not move
+// when it went. Under test: the unpacker's handshake -- holding each beat
+// until all four of its pixels are accepted, and raising start-of-packet on
+// the first one only.
 `timescale 1ns/1ps
 
 module tb_domofon_edge_accel_gray;
@@ -148,25 +147,22 @@ module tb_domofon_edge_accel_gray;
     rst_n = 1;
     repeat (8) @(posedge clk);
 
-    // --- pass 1: BGRx, gray replicated by the "host" ---
-    configure(1'b0);
-    fork
-      push_frame(1'b0);
-      collect(cap_bgrx);
-    join
-    $display("BGRx: odebrano %0d bajtow mapy krawedzi", cap_n);
-
-    repeat (20) @(posedge clk);
-    csr_write(6'h00, 32'd0);           // disable, resets gray_sel
-    repeat (20) @(posedge clk);
-
-    // --- pass 2: bare Y plane, 4 pixels per beat ---
     configure(1'b1);
     fork
       push_frame(1'b1);
       collect(cap_gray);
     join
-    $display("GRAY: odebrano %0d bajtow mapy krawedzi", cap_n);
+    $display("odebrano %0d bajtow mapy krawedzi", cap_n);
+    begin
+      int fd, v;
+      fd = $fopen("golden_edge.txt", "r");
+      if (fd == 0) begin $display("TEST FAIL: brak golden_edge.txt"); $finish; end
+      for (k = 0; k < W*H; k++) begin
+        void'($fscanf(fd, "%d\n", v));
+        cap_bgrx[k] = byte'(v);
+      end
+      $fclose(fd);
+    end
 
     for (k = 0; k < W*H; k++) begin
       if (cap_bgrx[k] !== cap_gray[k]) begin
@@ -176,8 +172,8 @@ module tb_domofon_edge_accel_gray;
       end
     end
 
-    if (errors == 0) $display("GRAY-MODE TEST PASS (mapy identyczne)");
-    else             $display("GRAY-MODE TEST FAIL: %0d roznic", errors);
+    if (errors == 0) $display("Y-PLANE TEST PASS (zgodne ze wzorcem sprzed usuniecia rgb_to_gray)");
+    else             $display("Y-PLANE TEST FAIL: %0d roznic", errors);
     $finish;
   end
 

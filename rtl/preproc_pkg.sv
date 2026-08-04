@@ -1,18 +1,9 @@
 package preproc_pkg;
-  function automatic logic [7:0] rgb_to_gray(
-    input logic [7:0] r,
-    input logic [7:0] g,
-    input logic [7:0] b
-  );
-    logic [17:0] weighted;
-    begin
-      weighted = ({10'd0, r} * 18'd77) +
-                 ({10'd0, g} * 18'd150) +
-                 ({10'd0, b} * 18'd29);
-      rgb_to_gray = weighted[15:8];
-    end
-  endfunction
-
+  // rgb_to_gray lived here until the pixel pipeline started taking the
+  // decoder's Y plane directly. It only ever computed an identity in
+  // production -- the host replicated one gray byte into B/G/R and the
+  // weights sum to 256 -- and for HD it was the wrong matrix anyway:
+  // BT.601 weights over BT.709 content.
   function automatic logic in_rect(
     input logic [15:0] x,
     input logic [15:0] y,

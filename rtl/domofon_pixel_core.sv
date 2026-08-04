@@ -19,13 +19,13 @@ module domofon_pixel_core #(
   input  logic [15:0] cfg_light_w,
   input  logic [15:0] cfg_light_h,
   input  logic [15:0] cfg_edge_threshold,
-  input  logic        cfg_bgr_order,
 
   input  logic        frame_start,
   input  logic        pixel_valid,
-  input  logic [7:0]  pixel_c0,
-  input  logic [7:0]  pixel_c1,
-  input  logic [7:0]  pixel_c2,
+  // One luma byte per pixel: the source is the decoder's Y plane, which is
+  // already exactly what every consumer here wants (Sobel, the laplacian
+  // sharpness sum, and the light-ROI mean are all gray-domain).
+  input  logic [7:0]  pixel_gray,
   output logic        pixel_ready,
 
   output logic        gray_valid,
@@ -104,11 +104,7 @@ module domofon_pixel_core #(
   assign pixel_ready = 1'b1;
 
   always_comb begin
-    if (cfg_bgr_order) begin
-      gray_next = rgb_to_gray(pixel_c2, pixel_c1, pixel_c0);
-    end else begin
-      gray_next = rgb_to_gray(pixel_c0, pixel_c1, pixel_c2);
-    end
+    gray_next = pixel_gray;
 
     if (y[0]) begin
       prev_row_gray = line_even[x];
