@@ -1151,7 +1151,14 @@ module domofon_cnn_engine #(
                         cnt <= cnt + 32'd1;
                     end else begin
                         cnt <= cnt + 32'd1;
-                        if (cnt + 32'd1 >= d_out_c) begin
+                        // Load a WHOLE oc tile (16 entries), not just d_out_c:
+                        // the PW core drains all 16 lanes regardless, so with
+                        // out_c < 16 the unloaded entries kept the previous
+                        // layer's params and the padding lanes emitted small
+                        // nonzero values instead of 0. SFace's out_c is always
+                        // a multiple of 16, so the tile always filled itself.
+                        // The compiler pads the param block to match.
+                        if (cnt + 32'd1 >= (oc_tiles << 4)) begin
                             blk <= '0;
                             state <= P_BLK;
                         end else begin

@@ -157,7 +157,7 @@ module tb_domofon_cnn_engine_yunet;
         while ($fread(gbyte, fd) == 1) begin
             got = mem[(base + addr) >> 5][((base+addr) % 32)*8 +: 8];
             if (got !== gbyte) begin
-                if (mismatches < 4)
+                if (mismatches < 8)
                     $display("MISMATCH L%02d(kind=%0d) bajt %0d: got=%0d want=%0d (pix=%0d ch=%0d)",
                               li, kind, addr, $signed(got), $signed(gbyte), addr/cpad, addr%cpad);
                 mismatches++;
@@ -165,7 +165,7 @@ module tb_domofon_cnn_engine_yunet;
             end
             addr++;
         end
-        if (mismatches > 0 && li < 2) begin
+        if (mismatches > 0 && (li == 37 || li == 38)) begin
             $write("  bledy wg kanalu L%02d:", li);
             for (int c = 0; c < 32; c++) $write(" %0d", ch_bad[c]);
             $display("");

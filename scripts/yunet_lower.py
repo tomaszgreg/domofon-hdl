@@ -79,9 +79,20 @@ def lower(model_path, in_h, in_w):
                 kind = KIND_DW
             elif kh == 1 and kw == 1:
                 kind = KIND_PW
+            elif ci == 1 and oc == 1:
+                # A dense 3x3 with one channel in and one out IS a depthwise
+                # 3x3 -- group=1=ci=co. Routing it to the DW core avoids
+                # needing an im2col expansion the engine cannot do anywhere
+                # except the input layer. YuNet's six single-channel head
+                # convs are all this shape; without it they were lowered to
+                # PW with im2col-ordered weights that nothing ever expanded,
+                # so the core read the previous layer's raw output as if it
+                # were 9 channels.
+                kind = KIND_DW
             else:
                 kind = KIND_PW          # dense 3x3 -> PW over im2col patches
-            ops.append(dict(kind=kind, node=n, dense3x3=(group == 1 and kh == 3),
+            ops.append(dict(kind=kind, node=n,
+                            dense3x3=(group == 1 and kh == 3 and kind == KIND_PW),
                             ci=ci, hi=hi, wi=wi, co=oc, ho=ho, wo=wo, stride=s,
                             src=n.input[0], dst=n.output[0]))
 

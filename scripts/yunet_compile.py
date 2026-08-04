@@ -309,9 +309,15 @@ def emit_blob(qops, placed, in_scale, act_bytes, in_c, in_h, in_w, out_names):
             align(64)
             w_addr = len(payload)
             if o["kind"] == KIND_DW:
+                # rows padded to the core's 32-channel tile: it reads a full
+                # tile regardless of how many channels are real, and emitting
+                # only the real ones left it reading whatever followed in the
+                # blob. SFace never showed this -- its DW layers are 32/64/...
+                # channels, always a whole number of tiles.
                 C = L["Wq"].shape[0]
-                Wp = np.zeros((C, 16), dtype=np.int8)
-                Wp[:, :9] = L["Wq"].reshape(C, 9)
+                Cp = ceil_to(C, CIN_TILE)
+                Wp = np.zeros((Cp, 16), dtype=np.int8)
+                Wp[:C, :9] = L["Wq"].reshape(C, 9)
                 payload.extend(Wp.tobytes())
             else:
                 # dense 3x3 and 1x1 alike become [OC][IC*KH*KW] in im2col
@@ -327,10 +333,20 @@ def emit_blob(qops, placed, in_scale, act_bytes, in_c, in_h, in_w, out_names):
                 payload.extend(tiles.tobytes())
             align(64)
             p_addr = len(payload)
-            for c in range(L["Wq"].shape[0]):
-                payload.extend(struct.pack("<iHhBB6x", int(L["bias"][c]),
-                                           int(L["m_pos"][c]), int(L["m_neg"][c]),
-                                           int(L["sh_pos"][c]), int(L["sh_neg"][c])))
+            # same padding rule for the per-channel requant params: the DW
+            # core loads a 32-entry tile, the PW core a 16-entry oc tile.
+            n_real = L["Wq"].shape[0]
+            n_par = (ceil_to(n_real, CIN_TILE) if o["kind"] == KIND_DW
+                     else ceil_to(n_real, COUT_TILE))
+            for c in range(n_par):
+                if c < n_real:
+                    payload.extend(struct.pack("<iHhBB6x", int(L["bias"][c]),
+                                               int(L["m_pos"][c]), int(L["m_neg"][c]),
+                                               int(L["sh_pos"][c]), int(L["sh_neg"][c])))
+                else:
+                    # padding channel: bias 0, multiplier 0 -> requant emits 0,
+                    # which is what the golden has there
+                    payload.extend(struct.pack("<iHhBB6x", 0, 0, 0, 1, 1))
         descs.append((L, w_addr, p_addr))
 
     n = len(descs)
