@@ -23,6 +23,7 @@ Usage:
 """
 
 import argparse
+import json
 import os
 import struct
 import sys
@@ -384,6 +385,43 @@ def emit_blob(qops, placed, in_scale, act_bytes, in_c, in_h, in_w, out_names):
     return bytes(header) + bytes(desc_bytes) + bytes(payload)
 
 
+def head_map(model_path, ops):
+    """Map each ONNX graph output (cls_8, obj_16, bbox_32, kps_8, ...) to the
+    engine op that produces it.
+
+    The lowering stops at the first head op, so the tensor the CPU-side
+    Transpose/Reshape/Sigmoid chain consumes is what the engine actually
+    leaves in the activation buffer. Walking back from the named output to
+    the producing Conv is the only reliable way round: cls and obj are both
+    1-channel at every scale, so shape alone cannot tell them apart -- and
+    they do NOT appear in the order the channel counts suggest (the graph
+    emits cls, bbox, obj, kps).
+    """
+    g = onnx.load(model_path).graph
+    produced_by = {o: n for n in g.node for o in n.output}
+    conv_out = {n.output[0] for n in g.node if n.op_type == "Conv"}
+
+    def back(t, depth=0):
+        if t in conv_out:
+            return t
+        if t not in produced_by or depth > 12:
+            return None
+        for i in produced_by[t].input:
+            r = back(i, depth + 1)
+            if r:
+                return r
+        return None
+
+    by_dst = {o["dst"]: o for o in ops}
+    heads = {}
+    for out in g.output:
+        t = back(out.name)
+        if t is None or t not in by_dst:
+            continue
+        heads[out.name] = (t, by_dst[t])
+    return heads
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
@@ -450,6 +488,29 @@ def main():
     with open(args.out, "wb") as f:
         f.write(blob)
     print(f"blob: {args.out}, {len(blob)} bajtow, {len(ops)} deskryptorow")
+
+    # Head metadata for the host side. The blob header records only one
+    # output (ops[-1]), which is enough for SFace's single embedding but
+    # useless for a detector with 12 heads -- and the int8 scales live
+    # nowhere on disk at all, so without this file the host cannot
+    # dequantise anything it reads back.
+    heads = head_map(args.model, ops)
+    meta = {"in_w": args.w, "in_h": args.h, "in_scale": in_scale,
+            "act_bytes": act_bytes, "heads": {}}
+    for name, (tensor, o) in sorted(heads.items()):
+        off, _ = placed[tensor]
+        meta["heads"][name] = {
+            "off": off, "c": o["co"], "h": o["ho"], "w": o["wo"],
+            "tiles": (o["co"] + 31) // 32,
+            "stride": args.w // o["wo"],
+            "scale": float(scale[tensor]),
+        }
+    meta_path = os.path.splitext(args.out)[0] + "_heads.json"
+    with open(meta_path, "w") as f:
+        json.dump(meta, f, indent=2, sort_keys=True)
+    print(f"metadane glowic: {meta_path}, {len(meta['heads'])} wyjsc")
+    if len(meta["heads"]) != 12:
+        print(f"UWAGA: oczekiwano 12 glowic, znaleziono {len(meta['heads'])}")
 
     if args.golden:
         os.makedirs(args.golden, exist_ok=True)

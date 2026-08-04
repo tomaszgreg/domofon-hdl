@@ -86,11 +86,18 @@ module domofon_cnn_dw_core #(
     // bits, so 2+9 = 11 address bits = 2048 words = 28 M20K, against the 12
     // free. slot*MaxW + col fits 3*320 = 960 words in a 1024-deep RAM (14
     // M20K) and costs a 3-way constant mux, not a multiplier.
-    logic [255:0] rowbuf_mem [1024];
-    function automatic logic [9:0] rb_addr(input logic [1:0] slot,
-                                           input logic [9:0] col);
-        return 10'(slot * MaxW) + col;
-    endfunction
+    // THREE arrays, one per row slot, each indexed directly by the column.
+    // Measured: a single array with an arithmetic address (slot*MaxW + col)
+    // does NOT infer as memory at all -- 147,285 registers at MaxW=112 and
+    // 278,270 at 320, against 16,399 with the original {slot, col}
+    // concatenation. Quartus wants the index to be a plain signal, and a
+    // concatenation cannot express a 320-word stride without rounding the
+    // slot stride to 512 (11 address bits, ~26 M20K against 12 free).
+    // Separate arrays sidestep the address arithmetic entirely.
+    logic [255:0] rowbuf0 [MaxW];
+    logic [255:0] rowbuf1 [MaxW];
+    logic [255:0] rowbuf2 [MaxW];
+
     logic [9:0]   fill_x;
     logic [10:0]  fill_y;
 
@@ -126,7 +133,13 @@ module domofon_cnn_dw_core #(
 
     // row-buffer fill write -- UNCHANGED from v1 (never a timing violator)
     always_ff @(posedge clk) begin
-        if (do_fill) rowbuf_mem[rb_addr(fill_slot, fill_x)] <= a_data;
+        if (do_fill) begin
+            unique case (fill_slot)
+                2'd0:    rowbuf0[fill_x] <= a_data;
+                2'd1:    rowbuf1[fill_x] <= a_data;
+                default: rowbuf2[fill_x] <= a_data;
+            endcase
+        end
     end
 
     // ------------------------------------------------------------------
@@ -170,6 +183,17 @@ module domofon_cnn_dw_core #(
     logic [9:0] rd_col_r;
     logic       rd_oob_r;
     logic       rd_valid_r;
+    // Read all three row arrays at the same column and mux the DATA, where
+    // the original muxed the ADDRESS. Timing is unchanged: the read is still
+    // combinational out of the array and lands in row_word one cycle later,
+    // so this stays a 2-stage pipeline. An earlier attempt registered the
+    // array output here instead, which added a third stage and made every
+    // layer read stale data.
+    wire [255:0] rb_q = (rd_slot_r == 2'd0) ? rowbuf0[rd_col_r] :
+                        (rd_slot_r == 2'd1) ? rowbuf1[rd_col_r] :
+                                              rowbuf2[rd_col_r];
+
+
     always_ff @(posedge clk) begin
         rd_valid_r <= (state == S_COL_READ);
         rd_slot_r  <= rb_idx_row[r_cnt];
@@ -204,7 +228,7 @@ module domofon_cnn_dw_core #(
             // win_wr is stable here: it only flips at the end of S_COL_WAIT,
             // 3 cycles after the last S_COL_READ, while writes land 2 cycles
             // after their read cycle.
-            row_word[win_wr][rd_r_d][rd_c_d]     <= rowbuf_mem[rb_addr(rd_slot_r, rd_col_r)];
+            row_word[win_wr][rd_r_d][rd_c_d]     <= rb_q;
             row_word_oob[win_wr][rd_r_d][rd_c_d] <= rd_oob_r;
         end
     end

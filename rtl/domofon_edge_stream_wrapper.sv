@@ -84,7 +84,12 @@ module domofon_edge_stream_wrapper #(
   // measured ~380MB/s -- the FIFO only ever holds a burst backlog, the
   // full-frame sizing was belt-and-braces from the F2SDRAM-stall era
   // (since fixed, see dma-bottleneck-span-extender).
-  localparam int EDGE_FIFO_DEPTH = 65536;   // halved to free ~32 M20K for the CNN rowbuf RAM (drain 380MB/s vs 12.5MB/s produce, still >>real depth)
+  // Halved twice now. Drain is 380MB/s against 12.5MB/s produced, so steady
+  // -state occupancy is ~0 and the depth only has to cover the gap between
+  // DMA descriptors; 32k entries is still ~32x the worst burst measured.
+  // The second halving paid for YuNet's row buffers: the fitter needed 360
+  // M20K against the device's 358, and this frees ~14 physical blocks.
+  localparam int EDGE_FIFO_DEPTH = 32768;
   localparam int EDGE_FIFO_AW    = $clog2(EDGE_FIFO_DEPTH);
 
   logic [9:0] efifo_mem [0:EDGE_FIFO_DEPTH-1];

@@ -202,10 +202,38 @@ module domofon_cnn_engine #(
     logic [1:0]  mp_step;              // which corner of the window
     logic [255:0] mp_acc;
     logic [31:0] mp_push_addr;
+    // Maxpool writes its output tiles in exactly the order they are laid out
+    // (ct innermost, then ox, then oy), so the destination address is simply
+    // linear: +32B per push. That removes BOTH multiplies of the original
+    // ((oy*out_w + ox)*in_tiles + ct)<<5 -- which, as a continuous assign
+    // feeding the of_addr RAM write in one cycle, was a -5.12ns violator at
+    // 180MHz (10.85ns against a 5.555ns period). Same mistake the pw/fc path
+    // already made once and fixed with the c1_gpix/c1b_mul/c2_byteoff split.
+    logic [31:0] mp_addr_r;
+    // Read side needs the same treatment as resize's write side: the 2x2
+    // window straddles two input rows, so a row base plus a column offset
+    // plus two muxes, and no multiply on the rd_addr path.
+    logic [31:0] mp_src_row;     // input row 2*mp_oy, col 0
+    logic [31:0] mp_src_col;     // (2*mp_ox*in_tiles + mp_ct) << 5
+    logic [31:0] mp_src_base_r;  // mp_src_row + mp_src_col, pre-summed
+    logic [31:0] mp_row_stride;  // bytes per INPUT row = d_in_w*in_tiles<<5
+    logic [31:0] mp_tile32;      // bytes per input pixel = in_tiles << 5
+    // Resize reads ct, then ix, then iy -- exactly the input tensor's own
+    // layout -- so its read address is a plain linear counter.
+    logic [31:0] rs_rd_addr_r;
     logic [255:0] mp_push_data;
     logic        mp_push;
     logic        rs_push;
     logic [31:0] rs_push_addr;
+    // Resize cannot use a single linear counter: the four quads of one input
+    // pixel land on TWO different output rows. Split into a row base and a
+    // column offset, both maintained incrementally, so the per-quad address
+    // is adds and muxes only -- no multiply on the push path.
+    logic [31:0] rs_row_base;    // byte addr of output row 2*rs_iy, col 0
+    logic [31:0] rs_col_off;     // (2*rs_ix*in_tiles + rs_ct) << 5
+    logic [31:0] rs_pix_base;    // rs_row_base + rs_col_off, pre-summed
+    logic [31:0] rs_row_stride;  // bytes per output row = d_out_w*in_tiles<<5
+    logic [31:0] rs_tile32;      // bytes per output pixel = in_tiles << 5
     logic        ad_push;
 
     // ---- resize nearest 2x (kind 4) -------------------------------------
@@ -221,6 +249,14 @@ module domofon_cnn_engine #(
     // by construction (the compiler forces the producing layers onto one),
     // so this is a plain add and not a rescale.
     logic [31:0] ad_idx;
+    // Total 32B words in the tensor, computed once per layer. It used to be
+    // the loop bound itself -- `ad_idx+1 < (d_out_h*d_out_w*in_tiles)` --
+    // two chained multiplies evaluated every cycle, and after the maxpool
+    // and resize address paths were fixed this became the worst path at
+    // -0.969ns. Third instance of the same class in this engine: a runtime
+    // product on a per-cycle path. The other two hid in addresses, this one
+    // in a comparison, which is why an address-only sweep missed it.
+    logic [31:0] ad_total;
     logic [255:0] ad_a;
 
     function automatic logic [255:0] add_sat_i8x32(input logic [255:0] a,
@@ -542,9 +578,9 @@ module domofon_cnn_engine #(
         P_BLK, P_ACT_STR, P_ACT_FEED, P_GO, P_W_STR, P_W_FEED, P_WAIT,
         D_TILE, D_PAR_RD, D_PAR_W, D_GO, D_W_STR, D_W_FEED,
         D_FEED_RD, D_FEED_PUSH, D_WAIT,
-        M_RD, M_PUSH,          // maxpool 2x2/2 (format v2, kind 3)
-        R_RD, R_PUSH,          // resize nearest 2x (kind 4)
-        A_RD0, A_RD1, A_PUSH,  // element-wise add (kind 5)
+        M_SETUP, M_RD, M_PUSH, // maxpool 2x2/2 (format v2, kind 3)
+        R_SETUP, R_RD, R_PUSH, // resize nearest 2x (kind 4)
+        A_SETUP, A_RD0, A_RD1, A_PUSH, // element-wise add (kind 5)
 
         S_NEXT, S_DONE
     } state_e;
@@ -554,13 +590,12 @@ module domofon_cnn_engine #(
     assign mp_push = (state == M_PUSH) && of_room;
     assign mp_push_data = mp_acc;
     // maxpool keeps the channel count, so out_tiles == in_tiles
-    assign mp_push_addr = cur_dst_base +
-        ((((mp_oy * d_out_w) + mp_ox) * in_tiles + mp_ct) << 5);
+    assign mp_push_addr = mp_addr_r;
 
     assign rs_push = (state == R_PUSH) && of_room;
-    assign rs_push_addr = cur_dst_base +
-        (((((rs_iy << 1) + 32'(rs_quad[1])) * d_out_w
-           + ((rs_ix << 1) + 32'(rs_quad[0]))) * in_tiles + rs_ct) << 5);
+    assign rs_push_addr = rs_pix_base
+        + (rs_quad[1] ? rs_row_stride : 32'd0)
+        + (rs_quad[0] ? rs_tile32    : 32'd0);
 
     assign ad_push = (state == A_PUSH) && of_room;
 
@@ -986,14 +1021,27 @@ module domofon_cnn_engine #(
                         // maxpool 2x2/2: no weights, no params, no core
                         mp_oy <= '0; mp_ox <= '0; mp_ct <= '0;
                         mp_step <= 2'd0;
-                        state <= M_RD;
+                        mp_addr_r <= buf_base(d_dst) + d_dst_off;
+                        mp_tile32     <= dv_icp;
+                        mp_src_row    <= buf_base(d_src) + d_src_off;
+                        mp_src_col    <= '0;
+                        mp_src_base_r <= buf_base(d_src) + d_src_off;
+                        state <= M_SETUP;
                     end else if (d_kind == 3'd4) begin
                         rs_iy <= '0; rs_ix <= '0; rs_ct <= '0;
                         rs_quad <= 2'd0;
-                        state <= R_RD;
+                        // in_tiles<<5 == dv_icp: the padded channel count is
+                        // already a multiple of 32, and in_tiles is only
+                        // being assigned this cycle so it is not readable yet.
+                        rs_tile32    <= dv_icp;
+                        rs_rd_addr_r <= buf_base(d_src) + d_src_off;
+                        rs_row_base  <= buf_base(d_dst) + d_dst_off;
+                        rs_col_off   <= '0;
+                        rs_pix_base  <= buf_base(d_dst) + d_dst_off;
+                        state <= R_SETUP;
                     end else if (d_kind == 3'd5) begin
                         ad_idx <= '0;
-                        state <= A_RD0;
+                        state <= A_SETUP;
                     end else if (d_kind == 3'd1) begin
                         dw_in_w <= 10'(d_in_w);
                         dw_in_h <= 10'(d_in_h);
@@ -1017,13 +1065,16 @@ module domofon_cnn_engine #(
                 // mp_step selects the corner: 0=(2y,2x) 1=(2y,2x+1)
                 // 2=(2y+1,2x) 3=(2y+1,2x+1). Addresses are NHWC word
                 // indices: ((row*in_w + col)*in_tiles + ct).
+                M_SETUP: begin
+                    mp_row_stride <= 32'(d_in_w[15:0] * dv_icp[15:0]);
+                    state <= M_RD;
+                end
                 M_RD: begin
                     if (!rd_req) begin
                         rd_req  <= 1'b1;
-                        rd_addr <= cur_src_base +
-                            (((( (mp_oy << 1) + 32'(mp_step[1]) ) * d_in_w
-                               + ((mp_ox << 1) + 32'(mp_step[0])) ) * in_tiles
-                              + mp_ct) << 5);
+                        rd_addr <= mp_src_base_r
+                            + (mp_step[1] ? mp_row_stride : 32'd0)
+                            + (mp_step[0] ? mp_tile32    : 32'd0);
                     end else if (rd_done) begin
                         rd_req <= 1'b0;
                         mp_acc <= (mp_step == 2'd0) ? rd_data
@@ -1035,18 +1086,30 @@ module domofon_cnn_engine #(
                 M_PUSH: begin
                     if (of_room) begin
                         mp_step <= 2'd0;
+                        mp_addr_r <= mp_addr_r + 32'd32;
+                        // source column walks two input columns per output
+                        // one, so the ox step is tile32+32 (last tile of the
+                        // even column -> tile 0 two columns on), same shape
+                        // as the resize write side.
                         if (mp_ct + 32'd1 < in_tiles) begin
                             mp_ct <= mp_ct + 32'd1;
+                            mp_src_col    <= mp_src_col + 32'd32;
+                            mp_src_base_r <= mp_src_base_r + 32'd32;
                             state <= M_RD;
                         end else begin
                             mp_ct <= '0;
                             if (mp_ox + 32'd1 < d_out_w) begin
                                 mp_ox <= mp_ox + 32'd1;
+                                mp_src_col    <= mp_src_col + mp_tile32 + 32'd32;
+                                mp_src_base_r <= mp_src_base_r + mp_tile32 + 32'd32;
                                 state <= M_RD;
                             end else begin
                                 mp_ox <= '0;
                                 if (mp_oy + 32'd1 < d_out_h) begin
                                     mp_oy <= mp_oy + 32'd1;
+                                    mp_src_row    <= mp_src_row + (mp_row_stride << 1);
+                                    mp_src_col    <= '0;
+                                    mp_src_base_r <= mp_src_row + (mp_row_stride << 1);
                                     state <= M_RD;
                                 end else begin
                                     // S_NEXT already waits for the collect
@@ -1060,12 +1123,21 @@ module domofon_cnn_engine #(
                     end
                 end
 
+                // One registered 16x16 multiply, once per layer, for the
+                // output row stride. Its own state so it never lands on the
+                // push path: at 180MHz a bare DSP multiply (~3.7ns) fits in
+                // the 5.555ns period with margin, but only end-to-end
+                // registered.
+                R_SETUP: begin
+                    rs_row_stride <= 32'(d_out_w[15:0] * dv_icp[15:0]);
+                    state <= R_RD;
+                end
+
                 // ---------------- resize nearest 2x ----------------
                 R_RD: begin
                     if (!rd_req) begin
                         rd_req  <= 1'b1;
-                        rd_addr <= cur_src_base +
-                            ((((rs_iy * d_in_w) + rs_ix) * in_tiles + rs_ct) << 5);
+                        rd_addr <= rs_rd_addr_r;
                     end else if (rd_done) begin
                         rd_req  <= 1'b0;
                         rs_word <= rd_data;
@@ -1078,18 +1150,31 @@ module domofon_cnn_engine #(
                         if (rs_quad != 2'd3) begin
                             rs_quad <= rs_quad + 2'd1;
                         end else begin
+                            // rs_col_off tracks (2*rs_ix*in_tiles + rs_ct)<<5:
+                            // +32 per channel tile, and on the ix step it
+                            // jumps from tile in_tiles-1 of the even column to
+                            // tile 0 two columns on, i.e. by rs_tile32 + 32.
+                            rs_rd_addr_r <= rs_rd_addr_r + 32'd32;
                             if (rs_ct + 32'd1 < in_tiles) begin
                                 rs_ct <= rs_ct + 32'd1;
+                                rs_col_off  <= rs_col_off + 32'd32;
+                                rs_pix_base <= rs_pix_base + 32'd32;
                                 state <= R_RD;
                             end else begin
                                 rs_ct <= '0;
                                 if (rs_ix + 32'd1 < d_in_w) begin
                                     rs_ix <= rs_ix + 32'd1;
+                                    rs_col_off  <= rs_col_off + rs_tile32 + 32'd32;
+                                    rs_pix_base <= rs_pix_base + rs_tile32 + 32'd32;
                                     state <= R_RD;
                                 end else begin
                                     rs_ix <= '0;
                                     if (rs_iy + 32'd1 < d_in_h) begin
                                         rs_iy <= rs_iy + 32'd1;
+                                        // two output rows per input row
+                                        rs_row_base <= rs_row_base + (rs_row_stride << 1);
+                                        rs_col_off  <= '0;
+                                        rs_pix_base <= rs_row_base + (rs_row_stride << 1);
                                         state <= R_RD;
                                     end else begin
                                         state <= S_NEXT;
@@ -1101,6 +1186,13 @@ module domofon_cnn_engine #(
                 end
 
                 // ---------------- element-wise add ----------------
+                // dv_npx is d_out_h*d_out_w from S_DERIVE; in_tiles is being
+                // assigned in the dispatch cycle so dv_icp>>5 stands in for it.
+                A_SETUP: begin
+                    ad_total <= 32'(dv_npx[15:0] * (dv_icp[20:5]));
+                    state <= A_RD0;
+                end
+
                 // ad_idx walks the whole tensor in 32B words; both operands
                 // live in the same buffer select, at src_off and src2_off.
                 A_RD0: begin
@@ -1124,7 +1216,7 @@ module domofon_cnn_engine #(
                 end
                 A_PUSH: begin
                     if (of_room) begin
-                        if (ad_idx + 32'd1 < (d_out_h * d_out_w * in_tiles)) begin
+                        if (ad_idx + 32'd1 < ad_total) begin
                             ad_idx <= ad_idx + 32'd1;
                             state  <= A_RD0;
                         end else begin
