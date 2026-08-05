@@ -18,7 +18,20 @@ module domofon_pixel_core #(
   input  logic [15:0] cfg_light_y,
   input  logic [15:0] cfg_light_w,
   input  logic [15:0] cfg_light_h,
-  input  logic [15:0] cfg_edge_threshold,
+  // [15:0] fixed Sobel threshold, [31:16] extra threshold per unit of luma
+  // in 1/256ths. Sobel measures an ABSOLUTE brightness difference while human
+  // vision judges a relative one, so a single fixed threshold cannot serve
+  // both a dark object against a bright wall and the same object against dark
+  // clothing: measured on this camera, the bright-side edge of a phone gives
+  // a gradient near 160 while the dark-side edge of the SAME phone gives
+  // about 25. Both are obvious to the eye; only one clears a fixed
+  // threshold, so the phone-detection gate only ever found one edge of the
+  // pair and reported "clean".
+  //
+  // Scaling the threshold with local luma asks for less contrast where the
+  // scene is dark, which is what the eye does. A zero coefficient reproduces
+  // the old behaviour exactly.
+  input  logic [31:0] cfg_edge_threshold,
 
   input  logic        frame_start,
   input  logic        pixel_valid,
@@ -73,6 +86,17 @@ module domofon_pixel_core #(
   logic [7:0] w20;
   logic [7:0] w21;
   logic [7:0] w22;
+
+  // Luma-scaled edge threshold for the pixel currently leaving the 3x3
+  // window. w11 is that window's centre, i.e. the sample the Sobel result
+  // belongs to, so the threshold tracks the brightness of the very pixel
+  // being classified rather than the one arriving at the input.
+  logic [15:0] edge_threshold_now;
+  logic [23:0] edge_thr_scaled;
+  always_comb begin
+    edge_thr_scaled = {8'd0, cfg_edge_threshold[31:16]} * {16'd0, w11};
+    edge_threshold_now = 16'(cfg_edge_threshold[15:0]) + 16'(edge_thr_scaled[23:8]);
+  end
 
   logic signed [12:0] gx;
   logic signed [12:0] gy;
@@ -261,7 +285,8 @@ module domofon_pixel_core #(
           filter_x <= center_x;
           filter_y <= center_y;
           sobel_magnitude <= {2'b00, sobel_sum};
-          edge_flag <= sobel_sum >= cfg_edge_threshold[13:0];
+          // threshold = base + (k * luma) >> 8, saturated into 14 bits
+          edge_flag <= {2'b00, sobel_sum} >= edge_threshold_now;
           laplacian_value <= {{2{lap[13]}}, lap};
 
           if (face_hit) begin

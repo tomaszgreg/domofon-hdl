@@ -223,7 +223,10 @@ module domofon_edge_accel_mm #(
   logic [15:0] cfg_light_y;
   logic [15:0] cfg_light_w;
   logic [15:0] cfg_light_h;
-  logic [15:0] cfg_edge_threshold;
+  // [15:0] = staly prog Sobela, [31:16] = przyrost progu na jednostke
+  // luminancji w 1/256. Gorna polowa byla dotad odrzucana, wiec zero w niej
+  // odtwarza dokladnie dawne zachowanie.
+  logic [31:0] cfg_edge_threshold;
 
   logic [63:0] src_addr;
   logic [63:0] edge_addr;
@@ -267,12 +270,23 @@ module domofon_edge_accel_mm #(
   // number per frame, so neither costs a pass over the pixels.
   logic [1:0] gray_sel;
   logic [7:0] gray_byte;
+  // Byte order verified against hardware, not assumed: a bit-exact software
+  // model of the whole edge path (hdl/scripts/edge_model.py) reproduced the
+  // fabric's edge bitmap exactly only when the four pixels of a beat were
+  // reversed, and differed on 4% of pixels otherwise. The first pixel of the
+  // group therefore sits in the MOST significant byte.
+  //
+  // The original equivalence test could not have caught this: its testbench
+  // packed the beat with the same convention the unpacker read it back with,
+  // so it checked one assumption against itself rather than against the DMA
+  // stream. Reversed order produced ~30% spurious edges, from the artificial
+  // steps at every fourth pixel.
   always_comb begin
     unique case (gray_sel)
-      2'd0:    gray_byte = ast_in_data[7:0];
-      2'd1:    gray_byte = ast_in_data[15:8];
-      2'd2:    gray_byte = ast_in_data[23:16];
-      default: gray_byte = ast_in_data[31:24];
+      2'd0:    gray_byte = ast_in_data[31:24];
+      2'd1:    gray_byte = ast_in_data[23:16];
+      2'd2:    gray_byte = ast_in_data[15:8];
+      default: gray_byte = ast_in_data[7:0];
     endcase
   end
   wire stream_in_sop = ast_in_startofpacket && (gray_sel == 2'd0);
@@ -371,7 +385,7 @@ module domofon_edge_accel_mm #(
       cfg_light_y <= 16'd0;
       cfg_light_w <= 16'd0;
       cfg_light_h <= 16'd0;
-      cfg_edge_threshold <= 16'd96;
+      cfg_edge_threshold <= 32'd96;
       src_addr <= 64'd0;
       edge_addr <= 64'd0;
       gray_addr <= 64'd0;
@@ -445,7 +459,7 @@ module domofon_edge_accel_mm #(
             cfg_light_w <= avs_writedata[15:0];
             cfg_light_h <= avs_writedata[31:16];
           end
-          ADDR_EDGE_THRESHOLD: cfg_edge_threshold <= avs_writedata[15:0];
+          ADDR_EDGE_THRESHOLD: cfg_edge_threshold <= avs_writedata;
           ADDR_SRC_ADDR_LO: src_addr[31:0] <= avs_writedata;
           ADDR_SRC_ADDR_HI: src_addr[63:32] <= avs_writedata;
           ADDR_EDGE_ADDR_LO: edge_addr[31:0] <= avs_writedata;
@@ -503,7 +517,7 @@ module domofon_edge_accel_mm #(
         ADDR_FACE_ROI_WH: avs_readdata = {cfg_face_h, cfg_face_w};
         ADDR_LIGHT_ROI_XY: avs_readdata = {cfg_light_y, cfg_light_x};
         ADDR_LIGHT_ROI_WH: avs_readdata = {cfg_light_h, cfg_light_w};
-        ADDR_EDGE_THRESHOLD: avs_readdata = {16'd0, cfg_edge_threshold};
+        ADDR_EDGE_THRESHOLD: avs_readdata = cfg_edge_threshold;
         ADDR_SRC_ADDR_LO: avs_readdata = src_addr[31:0];
         ADDR_SRC_ADDR_HI: avs_readdata = src_addr[63:32];
         ADDR_EDGE_ADDR_LO: avs_readdata = edge_addr[31:0];

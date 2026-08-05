@@ -16,7 +16,7 @@ module domofon_edge_stream_wrapper #(
   input  logic [15:0] cfg_light_y,
   input  logic [15:0] cfg_light_w,
   input  logic [15:0] cfg_light_h,
-  input  logic [15:0] cfg_edge_threshold,
+  input  logic [31:0] cfg_edge_threshold,
 
   input  logic        in_valid,
   output logic        in_ready,
