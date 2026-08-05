@@ -80,10 +80,15 @@ module domofon_edge_accel_mm #(
   // conduit's protocol is "the far side edge-detects a toggle", so two
   // independent togglers compose exactly, with no arbitration and no risk of
   // one side's flip being swallowed by the other's.
-  logic [31:0] csr_mem_addr;
-  logic        csr_mem_rseq;
-  logic [31:0] dma_mem_addr;
-  logic        dma_mem_rseq;
+  // The cnn_ prefix on these four is load-bearing, not decorative: the
+  // GHRD's ghrd_timing.sdc cuts this module's crossing into u_cnn_top with
+  // a name pattern, and a register that misses the pattern gets timed as a
+  // real 100MHz -> 310MHz path. Naming them csr_/dma_ cost one build and
+  // 726 failing endpoints at -7.46ns.
+  logic [31:0] cnn_csr_mem_addr;
+  logic        cnn_csr_mem_rseq;
+  logic [31:0] cnn_dma_mem_addr;
+  logic        cnn_dma_mem_rseq;
 
   logic [31:0] cnn_dma_count;
   logic [31:0] cnn_dma_left;
@@ -373,8 +378,8 @@ module domofon_edge_accel_mm #(
       cnn_dma_busy  <= 1'b0;
       dma_valid_r   <= 1'b0;
       dma_sop_r     <= 1'b0;
-      dma_mem_addr  <= 32'd0;
-      dma_mem_rseq  <= 1'b0;
+      cnn_dma_mem_addr  <= 32'd0;
+      cnn_dma_mem_rseq  <= 1'b0;
       rack_sync     <= 3'd0;
       rack_seen     <= 1'b0;
     end else begin
@@ -385,7 +390,7 @@ module domofon_edge_accel_mm #(
           dma_valid_r <= 1'b0;
           if (cnn_dma_start && cnn_dma_count != 32'd0) begin
             cnn_dma_left  <= cnn_dma_count;
-            dma_mem_addr  <= csr_mem_addr;
+            cnn_dma_mem_addr  <= cnn_csr_mem_addr;
             cnn_dma_busy  <= 1'b1;
             dma_sop_r     <= 1'b1;
             cnn_dma_state <= DMA_REQ;
@@ -399,7 +404,7 @@ module domofon_edge_accel_mm #(
           // so both share one handshake and cannot both be in flight: the
           // FSM only runs while cnn_dma_busy, and software has no reason to
           // poke MEM_CMD during a burst it started.
-          dma_mem_rseq  <= ~dma_mem_rseq;
+          cnn_dma_mem_rseq  <= ~cnn_dma_mem_rseq;
           rack_seen     <= 1'b0;
           cnn_dma_state <= DMA_WAIT;
         end
@@ -417,7 +422,7 @@ module domofon_edge_accel_mm #(
           if (ast_hough_ready) begin
             dma_valid_r  <= 1'b0;
             dma_sop_r    <= 1'b0;
-            dma_mem_addr <= dma_mem_addr + 32'd4;
+            cnn_dma_mem_addr <= cnn_dma_mem_addr + 32'd4;
             cnn_dma_left <= cnn_dma_left - 32'd1;
             if (cnn_dma_left == 32'd1) begin
               cnn_dma_busy  <= 1'b0;
@@ -446,8 +451,8 @@ module domofon_edge_accel_mm #(
   assign ast_hough_endofpacket   = cnn_dma_busy ? (cnn_dma_left == 32'd1) : hough_src_eop;
   wire hough_src_ready = cnn_dma_busy ? 1'b0 : ast_hough_ready;
 
-  assign cnn_mem_addr = cnn_dma_busy ? dma_mem_addr : csr_mem_addr;
-  assign cnn_mem_rseq = csr_mem_rseq ^ dma_mem_rseq;
+  assign cnn_mem_addr = cnn_dma_busy ? cnn_dma_mem_addr : cnn_csr_mem_addr;
+  assign cnn_mem_rseq = cnn_csr_mem_rseq ^ cnn_dma_mem_rseq;
 
   domofon_edge_stream_wrapper #(
     .MAX_WIDTH(MAX_WIDTH)
@@ -548,10 +553,10 @@ module domofon_edge_accel_mm #(
       cnn_bufb <= 32'd0;
       cnn_bufin <= 32'd0;
       cnn_bufout <= 32'd0;
-      csr_mem_addr <= 32'd0;
+      cnn_csr_mem_addr <= 32'd0;
       cnn_mem_wdata <= 32'd0;
       cnn_mem_wseq <= 1'b0;
-      csr_mem_rseq <= 1'b0;
+      cnn_csr_mem_rseq <= 1'b0;
       cnn_dma_count <= 32'd0;
       cnn_mem_flush_seq <= 1'b0;
     end else begin
@@ -631,16 +636,16 @@ module domofon_edge_accel_mm #(
           ADDR_CNN_BUFB:   cnn_bufb      <= avs_writedata;
           ADDR_CNN_BUFIN:  cnn_bufin     <= avs_writedata;
           ADDR_CNN_BUFOUT: cnn_bufout    <= avs_writedata;
-          ADDR_CNN_MEM_ADDR: csr_mem_addr <= avs_writedata;
+          ADDR_CNN_MEM_ADDR: cnn_csr_mem_addr <= avs_writedata;
           ADDR_CNN_MEM_WDATA: begin
             cnn_mem_wdata <= avs_writedata;
             cnn_mem_wseq  <= ~cnn_mem_wseq;
-            csr_mem_addr  <= csr_mem_addr + 32'd4;
+            cnn_csr_mem_addr  <= cnn_csr_mem_addr + 32'd4;
           end
           ADDR_CNN_DMA_COUNT: cnn_dma_count <= avs_writedata;
           ADDR_CNN_MEM_CMD: begin
             if (avs_writedata[0])
-              csr_mem_rseq <= ~csr_mem_rseq;
+              cnn_csr_mem_rseq <= ~cnn_csr_mem_rseq;
             if (avs_writedata[1])
               cnn_mem_flush_seq <= ~cnn_mem_flush_seq;
           end
