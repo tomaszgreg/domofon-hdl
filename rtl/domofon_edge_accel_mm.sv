@@ -68,6 +68,39 @@ module domofon_edge_accel_mm #(
   output logic        irq
 );
   assign ast_hough_empty = 2'b00;
+
+  // Result-burst FSM state. Lives in this module's clock domain (the accel
+  // clock), so cnn_mem_rack_seq -- which is produced on the LPDDR4B axi4
+  // clock -- must be synchronized before an FSM may look at it. The CSR
+  // path gets away with reading it raw because software polls it; hardware
+  // does not.
+  // cnn_mem_addr and cnn_mem_rseq have two writers now -- the CSR path and
+  // the burst FSM -- so each keeps its own register and the port is the
+  // combination. The rseq case is why this is an XOR rather than a mux: the
+  // conduit's protocol is "the far side edge-detects a toggle", so two
+  // independent togglers compose exactly, with no arbitration and no risk of
+  // one side's flip being swallowed by the other's.
+  logic [31:0] csr_mem_addr;
+  logic        csr_mem_rseq;
+  logic [31:0] dma_mem_addr;
+  logic        dma_mem_rseq;
+
+  logic [31:0] cnn_dma_count;
+  logic [31:0] cnn_dma_left;
+  logic [31:0] cnn_dma_word;
+  logic        cnn_dma_busy;
+  logic [1:0]  cnn_dma_state;
+  logic [2:0]  rack_sync;
+  logic        rack_seen;
+  logic        dma_valid_r;
+  logic        dma_sop_r;
+
+  localparam logic [1:0] DMA_IDLE = 2'd0;
+  localparam logic [1:0] DMA_REQ  = 2'd1;
+  localparam logic [1:0] DMA_WAIT = 2'd2;
+  localparam logic [1:0] DMA_PUSH = 2'd3;
+
+
   localparam logic [5:0] ADDR_CONTROL        = 6'h00;
   localparam logic [5:0] ADDR_STATUS         = 6'h01;
   localparam logic [5:0] ADDR_FRAME_SIZE     = 6'h02;
@@ -146,6 +179,24 @@ module domofon_edge_accel_mm #(
   localparam logic [5:0] ADDR_CNN_MEM_RDATA= 6'h2b;
   localparam logic [5:0] ADDR_CNN_WORDS    = 6'h2c;
 
+  // Result burst: stream a block of CNN memory out through hough_out into
+  // dma_hough_write, instead of the host fetching it a word at a time.
+  //
+  // The trickle path costs one full host CSR round trip per 32-bit word
+  // (measured 2950 ns), which puts YuNet's 12 detection heads at ~30ms --
+  // more than the 49ms inference itself, and the reason the engine has not
+  // been worth using for detection. The same words fetched by an FSM on
+  // this side cost one cnn_mem read round trip each and leave through a
+  // path that already exists: this module owns both cnn_mem_* and the
+  // hough_out source feeding dma_hough_write, so no new master, no new
+  // stream, and no Platform Designer regeneration is involved.
+  //
+  // MEM_ADDR is reused as the source pointer (the FSM advances it exactly
+  // as the trickle path's own auto-increment does), so a burst is: set
+  // MEM_ADDR, set DMA_COUNT, arm dma_hough_write, write DMA_CTRL[0].
+  localparam logic [5:0] ADDR_CNN_DMA_COUNT = 6'h2f;
+  localparam logic [5:0] ADDR_CNN_DMA_CTRL  = 6'h30;
+
   // ------------------------------------------------------------------
   // Build identity / capability advertisement (read-only)
   // ------------------------------------------------------------------
@@ -188,12 +239,17 @@ module domofon_edge_accel_mm #(
                                             // 4B/pixel upload (CNNInferCompact)
   localparam int CAP_BIT_CNN_RAW_FC   = 2;  // raw i32 FC drain path
   localparam int CAP_BIT_HOUGH_GEN2   = 3;  // BRAM-accumulator Hough voter
+  localparam int CAP_BIT_CNN_RESULT_DMA = 4;  // ADDR_CNN_DMA_* burst readback
 
   localparam logic [31:0] FPGA_CAPS =
         (32'd1 << CAP_BIT_CNN_ENGINE)
       | (32'd1 << CAP_BIT_CNN_IM2COL)
       | (32'd1 << CAP_BIT_CNN_RAW_FC)
-      | (32'd1 << CAP_BIT_HOUGH_GEN2);
+      | (32'd1 << CAP_BIT_HOUGH_GEN2)
+      | (32'd1 << CAP_BIT_CNN_RESULT_DMA);
+
+  wire cnn_dma_start = avs_write && (avs_address == ADDR_CNN_DMA_CTRL) && avs_writedata[0];
+  wire rack_edge = rack_sync[2] ^ rack_sync[1];
 
   localparam int MAX_WIDTH_LIMIT = (MAX_WIDTH > 65535) ? 65535 : MAX_WIDTH;
 
@@ -302,6 +358,97 @@ module domofon_edge_accel_mm #(
     else if (stream_in_valid && stream_in_ready) gray_sel <= gray_sel + 2'd1;
   end
 
+  // Result-burst engine. One cnn_mem read in flight at a time, because that
+  // is all the conduit offers: rseq/rack_seq is a toggle handshake with no
+  // pipelining, and cnn_top extracts 32 bits from each 256-bit LPDDR4B beat
+  // and drops the rest. That caps this at roughly one word per read round
+  // trip -- far short of the stream's own capability, but still an order of
+  // magnitude better than paying a host CSR round trip per word. Widening it
+  // means a 256-bit path out of cnn_top, which does need Platform Designer.
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      cnn_dma_state <= DMA_IDLE;
+      cnn_dma_left  <= 32'd0;
+      cnn_dma_word  <= 32'd0;
+      cnn_dma_busy  <= 1'b0;
+      dma_valid_r   <= 1'b0;
+      dma_sop_r     <= 1'b0;
+      dma_mem_addr  <= 32'd0;
+      dma_mem_rseq  <= 1'b0;
+      rack_sync     <= 3'd0;
+      rack_seen     <= 1'b0;
+    end else begin
+      rack_sync <= {rack_sync[1:0], cnn_mem_rack_seq};
+
+      unique case (cnn_dma_state)
+        DMA_IDLE: begin
+          dma_valid_r <= 1'b0;
+          if (cnn_dma_start && cnn_dma_count != 32'd0) begin
+            cnn_dma_left  <= cnn_dma_count;
+            dma_mem_addr  <= csr_mem_addr;
+            cnn_dma_busy  <= 1'b1;
+            dma_sop_r     <= 1'b1;
+            cnn_dma_state <= DMA_REQ;
+          end else begin
+            cnn_dma_busy <= 1'b0;
+          end
+        end
+
+        DMA_REQ: begin
+          // The read is launched by the same rseq toggle the CSR path uses,
+          // so both share one handshake and cannot both be in flight: the
+          // FSM only runs while cnn_dma_busy, and software has no reason to
+          // poke MEM_CMD during a burst it started.
+          dma_mem_rseq  <= ~dma_mem_rseq;
+          rack_seen     <= 1'b0;
+          cnn_dma_state <= DMA_WAIT;
+        end
+
+        DMA_WAIT: begin
+          if (rack_edge && !rack_seen) begin
+            rack_seen     <= 1'b1;
+            cnn_dma_word  <= cnn_mem_rdata;
+            dma_valid_r   <= 1'b1;
+            cnn_dma_state <= DMA_PUSH;
+          end
+        end
+
+        DMA_PUSH: begin
+          if (ast_hough_ready) begin
+            dma_valid_r  <= 1'b0;
+            dma_sop_r    <= 1'b0;
+            dma_mem_addr <= dma_mem_addr + 32'd4;
+            cnn_dma_left <= cnn_dma_left - 32'd1;
+            if (cnn_dma_left == 32'd1) begin
+              cnn_dma_busy  <= 1'b0;
+              cnn_dma_state <= DMA_IDLE;
+            end else begin
+              cnn_dma_state <= DMA_REQ;
+            end
+          end
+        end
+
+        default: cnn_dma_state <= DMA_IDLE;
+      endcase
+    end
+  end
+
+  // hough_out carries either the voter's hits or a result burst, never both:
+  // a burst only runs between frames, when the voter is idle.
+  logic        hough_src_valid;
+  logic [31:0] hough_src_data;
+  logic        hough_src_sop;
+  logic        hough_src_eop;
+
+  assign ast_hough_valid         = cnn_dma_busy ? dma_valid_r : hough_src_valid;
+  assign ast_hough_data          = cnn_dma_busy ? cnn_dma_word : hough_src_data;
+  assign ast_hough_startofpacket = cnn_dma_busy ? dma_sop_r : hough_src_sop;
+  assign ast_hough_endofpacket   = cnn_dma_busy ? (cnn_dma_left == 32'd1) : hough_src_eop;
+  wire hough_src_ready = cnn_dma_busy ? 1'b0 : ast_hough_ready;
+
+  assign cnn_mem_addr = cnn_dma_busy ? dma_mem_addr : csr_mem_addr;
+  assign cnn_mem_rseq = csr_mem_rseq ^ dma_mem_rseq;
+
   domofon_edge_stream_wrapper #(
     .MAX_WIDTH(MAX_WIDTH)
   ) stream_wrapper (
@@ -337,11 +484,11 @@ module domofon_edge_accel_mm #(
     .cfg_hough_enable(cfg_hough_enable),
     .cfg_hough_mode_dump(cfg_hough_mode_dump),
     .cfg_hough_max_votes(cfg_hough_max_votes),
-    .ast_hough_valid(ast_hough_valid),
-    .ast_hough_ready(ast_hough_ready),
-    .ast_hough_data(ast_hough_data),
-    .ast_hough_startofpacket(ast_hough_startofpacket),
-    .ast_hough_endofpacket(ast_hough_endofpacket),
+    .ast_hough_valid(hough_src_valid),
+    .ast_hough_ready(hough_src_ready),
+    .ast_hough_data(hough_src_data),
+    .ast_hough_startofpacket(hough_src_sop),
+    .ast_hough_endofpacket(hough_src_eop),
     .hough_hit_count(hough_hit_count),
     .hough_dropped_count(hough_dropped_count)
   );
@@ -401,10 +548,11 @@ module domofon_edge_accel_mm #(
       cnn_bufb <= 32'd0;
       cnn_bufin <= 32'd0;
       cnn_bufout <= 32'd0;
-      cnn_mem_addr <= 32'd0;
+      csr_mem_addr <= 32'd0;
       cnn_mem_wdata <= 32'd0;
       cnn_mem_wseq <= 1'b0;
-      cnn_mem_rseq <= 1'b0;
+      csr_mem_rseq <= 1'b0;
+      cnn_dma_count <= 32'd0;
       cnn_mem_flush_seq <= 1'b0;
     end else begin
       if (frame_start_accept) begin
@@ -483,15 +631,16 @@ module domofon_edge_accel_mm #(
           ADDR_CNN_BUFB:   cnn_bufb      <= avs_writedata;
           ADDR_CNN_BUFIN:  cnn_bufin     <= avs_writedata;
           ADDR_CNN_BUFOUT: cnn_bufout    <= avs_writedata;
-          ADDR_CNN_MEM_ADDR: cnn_mem_addr <= avs_writedata;
+          ADDR_CNN_MEM_ADDR: csr_mem_addr <= avs_writedata;
           ADDR_CNN_MEM_WDATA: begin
             cnn_mem_wdata <= avs_writedata;
             cnn_mem_wseq  <= ~cnn_mem_wseq;
-            cnn_mem_addr  <= cnn_mem_addr + 32'd4;
+            csr_mem_addr  <= csr_mem_addr + 32'd4;
           end
+          ADDR_CNN_DMA_COUNT: cnn_dma_count <= avs_writedata;
           ADDR_CNN_MEM_CMD: begin
             if (avs_writedata[0])
-              cnn_mem_rseq <= ~cnn_mem_rseq;
+              csr_mem_rseq <= ~csr_mem_rseq;
             if (avs_writedata[1])
               cnn_mem_flush_seq <= ~cnn_mem_flush_seq;
           end
@@ -550,6 +699,8 @@ module domofon_edge_accel_mm #(
         ADDR_CNN_BUFIN:     avs_readdata = cnn_bufin;
         ADDR_CNN_BUFOUT:    avs_readdata = cnn_bufout;
         ADDR_CNN_MEM_ADDR:  avs_readdata = cnn_mem_addr;
+        ADDR_CNN_DMA_COUNT: avs_readdata = cnn_dma_count;
+        ADDR_CNN_DMA_CTRL:  avs_readdata = {30'd0, cnn_dma_busy, 1'b0};
         ADDR_CNN_MEM_RDATA: avs_readdata = cnn_mem_rdata;
         ADDR_CNN_WORDS:     avs_readdata = cnn_words_count;
         ADDR_FPGA_ID:       avs_readdata = {FPGA_ID_MAGIC, FPGA_IFACE_VERSION};
