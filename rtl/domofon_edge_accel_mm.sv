@@ -90,6 +90,23 @@ module domofon_edge_accel_mm #(
   logic [31:0] cnn_dma_mem_addr;
   logic        cnn_dma_mem_rseq;
 
+  logic [31:0] cnn_up_count;
+  logic [31:0] cnn_up_addr;
+  logic [31:0] cnn_up_left;
+  logic [31:0] cnn_up_wdata;
+  logic        cnn_up_busy;
+  logic        cnn_up_wseq;
+  logic [1:0]  cnn_up_state;
+  logic [2:0]  wcnt_sync;
+  logic        wcnt_ref;
+  logic [31:0] cnn_csr_mem_wdata;
+  logic        cnn_csr_mem_wseq;
+
+  localparam logic [1:0] UP_IDLE  = 2'd0;
+  localparam logic [1:0] UP_FETCH = 2'd1;
+  localparam logic [1:0] UP_SEND  = 2'd2;
+  localparam logic [1:0] UP_WAIT  = 2'd3;
+
   logic [31:0] cnn_dma_count;
   logic [31:0] cnn_dma_left;
   logic [31:0] cnn_dma_word;
@@ -202,6 +219,18 @@ module domofon_edge_accel_mm #(
   localparam logic [5:0] ADDR_CNN_DMA_COUNT = 6'h2f;
   localparam logic [5:0] ADDR_CNN_DMA_CTRL  = 6'h30;
 
+  // Upload burst: the mirror of the result burst, in the other direction.
+  // The host arms dma_read with the payload exactly as it does for a frame;
+  // the words arrive on this module's existing pixel stream and go straight
+  // into the CNN memory port instead of the pixel core.
+  //
+  // Measured, this is the bigger of the two halves by an order of magnitude:
+  // the CSR trickle writes at 412 ns/word, which for YuNet's 0.94MB compact
+  // input is ~97ms -- against ~7ms for reading its results back. Optimising
+  // the readback first was the wrong end, and only measuring said so.
+  localparam logic [5:0] ADDR_CNN_UP_COUNT = 6'h31;
+  localparam logic [5:0] ADDR_CNN_UP_CTRL  = 6'h32;
+
   // ------------------------------------------------------------------
   // Build identity / capability advertisement (read-only)
   // ------------------------------------------------------------------
@@ -245,13 +274,15 @@ module domofon_edge_accel_mm #(
   localparam int CAP_BIT_CNN_RAW_FC   = 2;  // raw i32 FC drain path
   localparam int CAP_BIT_HOUGH_GEN2   = 3;  // BRAM-accumulator Hough voter
   localparam int CAP_BIT_CNN_RESULT_DMA = 4;  // ADDR_CNN_DMA_* burst readback
+  localparam int CAP_BIT_CNN_UPLOAD_DMA = 5;  // ADDR_CNN_UP_* burst upload
 
   localparam logic [31:0] FPGA_CAPS =
         (32'd1 << CAP_BIT_CNN_ENGINE)
       | (32'd1 << CAP_BIT_CNN_IM2COL)
       | (32'd1 << CAP_BIT_CNN_RAW_FC)
       | (32'd1 << CAP_BIT_HOUGH_GEN2)
-      | (32'd1 << CAP_BIT_CNN_RESULT_DMA);
+      | (32'd1 << CAP_BIT_CNN_RESULT_DMA)
+      | (32'd1 << CAP_BIT_CNN_UPLOAD_DMA);
 
   wire cnn_dma_start = avs_write && (avs_address == ADDR_CNN_DMA_CTRL) && avs_writedata[0];
   wire rack_edge = rack_sync[2] ^ rack_sync[1];
@@ -353,8 +384,12 @@ module domofon_edge_accel_mm #(
   wire stream_in_sop = ast_in_startofpacket && (gray_sel == 2'd0);
 
   assign stream_in_valid = ast_in_valid && control_enable && config_valid;
-  assign ast_in_ready = control_enable && config_valid && stream_in_ready &&
-                        (gray_sel == 2'd3);
+  // During an upload the incoming stream belongs to the burst FSM, not the
+  // pixel core: same dma_read engine, same beats, different destination.
+  assign ast_in_ready = cnn_up_busy
+      ? (cnn_up_state == UP_FETCH)
+      : (control_enable && config_valid && stream_in_ready &&
+         (gray_sel == 2'd3));
   assign frame_start_accept = stream_in_valid && stream_in_ready && stream_in_sop;
 
   always_ff @(posedge clk) begin
@@ -438,6 +473,77 @@ module domofon_edge_accel_mm #(
     end
   end
 
+  wire cnn_up_start = avs_write && (avs_address == ADDR_CNN_UP_CTRL) && avs_writedata[0];
+
+  // Upload burst. One word in flight, paced by cnn_words_count advancing --
+  // the loader in domofon_cnn_top increments it once per accepted store, so
+  // its low bit is a per-word acknowledgement that costs no extra conduit
+  // signal. The comparison is against a level captured when the store was
+  // offered, not an edge, so a still-propagating acknowledgement from the
+  // previous word cannot be mistaken for this one's.
+  always_ff @(posedge clk) begin
+    if (!rst_n) begin
+      cnn_up_state <= UP_IDLE;
+      cnn_up_addr  <= 32'd0;
+      cnn_up_left  <= 32'd0;
+      cnn_up_wdata <= 32'd0;
+      cnn_up_busy  <= 1'b0;
+      cnn_up_wseq  <= 1'b0;
+      wcnt_sync    <= 3'd0;
+      wcnt_ref     <= 1'b0;
+    end else begin
+      wcnt_sync <= {wcnt_sync[1:0], cnn_words_count[0]};
+
+      unique case (cnn_up_state)
+        UP_IDLE: begin
+          if (cnn_up_start && cnn_up_count != 32'd0) begin
+            // +4 because the loader stores at (cnn_mem_addr - 4): the CSR
+            // path auto-increments in the same write that flips wseq, and
+            // this must present the address the same way.
+            cnn_up_addr  <= cnn_csr_mem_addr + 32'd4;
+            cnn_up_left  <= cnn_up_count;
+            cnn_up_busy  <= 1'b1;
+            cnn_up_state <= UP_FETCH;
+          end else begin
+            cnn_up_busy <= 1'b0;
+          end
+        end
+
+        UP_FETCH: begin
+          // Gate on the handshake this state actually performs, not on
+          // valid alone -- they coincide today because ready is asserted
+          // throughout UP_FETCH, and this keeps them coinciding if that
+          // ever stops being true.
+          if (ast_in_valid && ast_in_ready) begin
+            cnn_up_wdata <= ast_in_data;
+            cnn_up_state <= UP_SEND;
+          end
+        end
+
+        UP_SEND: begin
+          cnn_up_wseq  <= ~cnn_up_wseq;
+          wcnt_ref     <= wcnt_sync[2];
+          cnn_up_state <= UP_WAIT;
+        end
+
+        UP_WAIT: begin
+          if (wcnt_sync[2] != wcnt_ref) begin
+            cnn_up_addr <= cnn_up_addr + 32'd4;
+            cnn_up_left <= cnn_up_left - 32'd1;
+            if (cnn_up_left == 32'd1) begin
+              cnn_up_busy  <= 1'b0;
+              cnn_up_state <= UP_IDLE;
+            end else begin
+              cnn_up_state <= UP_FETCH;
+            end
+          end
+        end
+
+        default: cnn_up_state <= UP_IDLE;
+      endcase
+    end
+  end
+
   // hough_out carries either the voter's hits or a result burst, never both:
   // a burst only runs between frames, when the voter is idle.
   logic        hough_src_valid;
@@ -451,8 +557,11 @@ module domofon_edge_accel_mm #(
   assign ast_hough_endofpacket   = cnn_dma_busy ? (cnn_dma_left == 32'd1) : hough_src_eop;
   wire hough_src_ready = cnn_dma_busy ? 1'b0 : ast_hough_ready;
 
-  assign cnn_mem_addr = cnn_dma_busy ? cnn_dma_mem_addr : cnn_csr_mem_addr;
-  assign cnn_mem_rseq = cnn_csr_mem_rseq ^ cnn_dma_mem_rseq;
+  assign cnn_mem_addr  = cnn_up_busy  ? cnn_up_addr :
+                         cnn_dma_busy ? cnn_dma_mem_addr : cnn_csr_mem_addr;
+  assign cnn_mem_rseq  = cnn_csr_mem_rseq ^ cnn_dma_mem_rseq;
+  assign cnn_mem_wdata = cnn_up_busy ? cnn_up_wdata : cnn_csr_mem_wdata;
+  assign cnn_mem_wseq  = cnn_csr_mem_wseq ^ cnn_up_wseq;
 
   domofon_edge_stream_wrapper #(
     .MAX_WIDTH(MAX_WIDTH)
@@ -554,8 +663,9 @@ module domofon_edge_accel_mm #(
       cnn_bufin <= 32'd0;
       cnn_bufout <= 32'd0;
       cnn_csr_mem_addr <= 32'd0;
-      cnn_mem_wdata <= 32'd0;
-      cnn_mem_wseq <= 1'b0;
+      cnn_csr_mem_wdata <= 32'd0;
+      cnn_csr_mem_wseq <= 1'b0;
+      cnn_up_count <= 32'd0;
       cnn_csr_mem_rseq <= 1'b0;
       cnn_dma_count <= 32'd0;
       cnn_mem_flush_seq <= 1'b0;
@@ -638,11 +748,12 @@ module domofon_edge_accel_mm #(
           ADDR_CNN_BUFOUT: cnn_bufout    <= avs_writedata;
           ADDR_CNN_MEM_ADDR: cnn_csr_mem_addr <= avs_writedata;
           ADDR_CNN_MEM_WDATA: begin
-            cnn_mem_wdata <= avs_writedata;
-            cnn_mem_wseq  <= ~cnn_mem_wseq;
+            cnn_csr_mem_wdata <= avs_writedata;
+            cnn_csr_mem_wseq  <= ~cnn_csr_mem_wseq;
             cnn_csr_mem_addr  <= cnn_csr_mem_addr + 32'd4;
           end
           ADDR_CNN_DMA_COUNT: cnn_dma_count <= avs_writedata;
+          ADDR_CNN_UP_COUNT:  cnn_up_count  <= avs_writedata;
           ADDR_CNN_MEM_CMD: begin
             if (avs_writedata[0])
               cnn_csr_mem_rseq <= ~cnn_csr_mem_rseq;
@@ -706,6 +817,8 @@ module domofon_edge_accel_mm #(
         ADDR_CNN_MEM_ADDR:  avs_readdata = cnn_mem_addr;
         ADDR_CNN_DMA_COUNT: avs_readdata = cnn_dma_count;
         ADDR_CNN_DMA_CTRL:  avs_readdata = {30'd0, cnn_dma_busy, 1'b0};
+        ADDR_CNN_UP_COUNT:  avs_readdata = cnn_up_count;
+        ADDR_CNN_UP_CTRL:   avs_readdata = {30'd0, cnn_up_busy, 1'b0};
         ADDR_CNN_MEM_RDATA: avs_readdata = cnn_mem_rdata;
         ADDR_CNN_WORDS:     avs_readdata = cnn_words_count;
         ADDR_FPGA_ID:       avs_readdata = {FPGA_ID_MAGIC, FPGA_IFACE_VERSION};

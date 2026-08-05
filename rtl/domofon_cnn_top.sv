@@ -151,6 +151,18 @@ module domofon_cnn_top (
     end
     wire start_edge = start_sync[2] ^ start_sync[1];   // 1-cycle pulse, clk_axi domain
     wire wseq_edge  = wseq_sync[2]  ^ wseq_sync[1];
+
+    // wseq_edge is a one-cycle pulse and the loader only looks at it in
+    // L_IDLE, so any store arriving during an AXI write or a read simply
+    // vanished. That was harmless while the only writer was the host CSR
+    // trickle, which is ~40x slower than this loader's worst case and can
+    // never catch it busy. A hardware burst writer can and does: it stalls
+    // on every 8th word, exactly when the loader is in L_WRITE.
+    //
+    // One pending slot is enough and not by luck -- the burst FSM waits for
+    // each word's acknowledgement (cnn_words_count advancing) before
+    // offering the next, so at most one store can ever be outstanding.
+    logic wseq_pending;
     wire rseq_edge  = rseq_sync[2]  ^ rseq_sync[1];
     wire flush_edge = flush_sync[2] ^ flush_sync[1];
 
@@ -251,6 +263,24 @@ module domofon_cnn_top (
     logic [31:0]  eng_req_wstrb;
     logic         eng_req_seq_hint;
 
+    // Declared here rather than after the instantiation below purely so this
+    // module can be simulated: Quartus resolves declarations first, but a
+    // standards-strict front end turns each use-before-declaration into an
+    // implicit 1-bit net and then rejects the 32-bit part-select on
+    // port_resp_data. Moving the declarations up is the whole fix -- no
+    // logic changes -- and it is what let this path get a testbench at all.
+    logic         ld_req_valid, ld_req_write;
+    logic [31:0]  ld_req_addr;
+    logic [255:0] ld_req_wdata;
+    logic [31:0]  ld_req_wstrb;
+
+    logic         port_ready, port_resp_valid;
+    logic [255:0] port_resp_data;
+    logic         port_wr_idle;
+
+    // shared adapter port: engine owns it while busy, loader otherwise
+    wire          sel_engine = eng_busy;
+
     domofon_cnn_mem_cdc u_mem_cdc (
         .clk_cnn(clk_cnn), .rst_cnn_n(rst_cnn_n_sync),
         .eng_req_valid(eng_req_valid_cnn), .eng_req_ready(eng_req_ready_cnn),
@@ -273,17 +303,8 @@ module domofon_cnn_top (
     // ------------------------------------------------------------------
     // adapter (clk_axi domain, unchanged)
     // ------------------------------------------------------------------
-    logic         ld_req_valid, ld_req_write;
-    logic [31:0]  ld_req_addr;
-    logic [255:0] ld_req_wdata;
-    logic [31:0]  ld_req_wstrb;
-
-    logic         port_ready, port_resp_valid;
-    logic [255:0] port_resp_data;
-    logic         port_wr_idle;
 
     // shared adapter port: engine owns it while busy, loader otherwise
-    wire         sel_engine = eng_busy;
     wire         req_valid  = sel_engine ? eng_req_valid : ld_req_valid;
     wire         req_write  = sel_engine ? eng_req_write : ld_req_write;
     wire [31:0]  req_addr   = sel_engine ? eng_req_addr  : ld_req_addr;
@@ -346,6 +367,7 @@ module domofon_cnn_top (
     always_ff @(posedge clk_axi or negedge rst_n) begin
         if (!rst_n) begin
             lstate <= L_IDLE;
+            wseq_pending <= 1'b0;
             ld_req_valid <= 1'b0;
             ld_req_write <= 1'b0;
             stage_dirty <= 1'b0;
@@ -354,9 +376,17 @@ module domofon_cnn_top (
             cnn_mem_rack_seq <= 1'b0;
             pend_store <= 1'b0;
         end else begin
+            // Consumed exactly where L_IDLE acts on it, below.
+            automatic logic wseq_consume = (lstate == L_IDLE) && wseq_pending;
+            if (wseq_edge)   wseq_pending <= 1'b1;
+            if (wseq_consume) wseq_pending <= 1'b0;
+            // A store arriving in the same cycle one is consumed keeps the
+            // slot set rather than being dropped by the clear.
+            if (wseq_edge && wseq_consume) wseq_pending <= 1'b1;
+
             unique case (lstate)
                 L_IDLE: begin
-                    if (wseq_edge) begin
+                    if (wseq_pending) begin
                         // store cnn_mem_wdata at (cnn_mem_addr - 4): the CSR
                         // auto-increments the address in the same write that
                         // flips wseq
