@@ -1,0 +1,198 @@
+`timescale 1ns/1ps
+
+// How much of an inference is the engine waiting for LPDDR4B?
+//
+// The existing engine testbenches answer 8.8M cycles for SFace, and the
+// hardware takes about twice that. The gap is entirely in what they do not
+// model: they drive the engine's memory port directly, with req_ready tied
+// high and a response every next cycle, so neither domofon_cnn_axi's
+// prefetcher nor the memory's latency exists in them at all. Every estimate
+// this project has made for the CNN path came from that number and was
+// therefore wrong by 2x at the root.
+//
+// This one instantiates the whole stack -- engine, CDC, AXI adapter -- with
+// a slave that answers on a configurable delay, and counts where the cycles
+// go. The point is a loop measured in minutes: a 40-minute fabric build per
+// experiment is why the prefetcher has never been tuned against anything.
+//
+// +LAT=<n> sets the read latency in AXI clocks (default 40, roughly what an
+// EMIF round trip costs at 310MHz).
+module tb_domofon_cnn_memstall;
+
+    logic clk_axi = 0;
+    logic clk_cnn = 0;
+    logic rst_n = 0;
+    always #1.61 clk_axi = ~clk_axi;   // ~310MHz
+    always #2.63 clk_cnn = ~clk_cnn;   // ~190MHz
+
+    initial begin
+        repeat (10) @(posedge clk_axi);
+        rst_n = 1;
+    end
+
+    localparam logic [31:0] BLOB_BASE = 32'h0000_0000;
+    localparam logic [31:0] BUF_A     = 32'h00A0_0000;
+    localparam logic [31:0] BUF_B     = 32'h00B0_0000;
+    localparam logic [31:0] BUF_IN    = 32'h00C0_0000;
+    localparam logic [31:0] BUF_OUT   = 32'h00F0_0000;
+
+    logic        start, busy, done;
+    logic [5:0]  layer;
+    logic [31:0] words_count;
+
+    logic [29:0]  awaddr, araddr;
+    logic [7:0]   arlen;
+    logic         awvalid, awready, arvalid, arready;
+    logic [255:0] wdata, rdata;
+    logic [31:0]  wstrb;
+    logic         wvalid, wready, wlast, rvalid, rready, rlast, bvalid, bready;
+
+    domofon_cnn_top dut (
+        .clk_axi(clk_axi), .rst_n(rst_n), .clk_cnn(clk_cnn), .rst_cnn_n(rst_n),
+        .cnn_start_seq(start),
+        .cnn_blob_base(BLOB_BASE), .cnn_bufa(BUF_A), .cnn_bufb(BUF_B),
+        .cnn_bufin(BUF_IN), .cnn_bufout(BUF_OUT),
+        .cnn_mem_addr(32'd0), .cnn_mem_wdata(32'd0),
+        .cnn_mem_wseq(1'b0), .cnn_mem_rseq(1'b0), .cnn_mem_flush_seq(1'b0),
+        .cnn_busy(busy), .cnn_done(done), .cnn_layer(layer),
+        .cnn_mem_rdata(), .cnn_mem_rack_seq(), .cnn_words_count(words_count),
+
+        .m_axi_awaddr(awaddr), .m_axi_awburst(), .m_axi_awid(), .m_axi_awlen(),
+        .m_axi_awlock(), .m_axi_awqos(), .m_axi_awsize(), .m_axi_awvalid(awvalid),
+        .m_axi_awuser(), .m_axi_awprot(), .m_axi_awready(awready),
+        .m_axi_araddr(araddr), .m_axi_arburst(), .m_axi_arid(), .m_axi_arlen(arlen),
+        .m_axi_arlock(), .m_axi_arqos(), .m_axi_arsize(), .m_axi_arvalid(arvalid),
+        .m_axi_aruser(), .m_axi_arprot(), .m_axi_arready(arready),
+        .m_axi_wdata(wdata), .m_axi_wstrb(wstrb), .m_axi_wlast(wlast),
+        .m_axi_wvalid(wvalid), .m_axi_wready(wready),
+        .m_axi_bready(bready), .m_axi_bid(7'd0), .m_axi_bresp(2'd0), .m_axi_bvalid(bvalid),
+        .m_axi_rready(rready), .m_axi_rdata(rdata), .m_axi_rid(7'd0), .m_axi_rresp(2'd0),
+        .m_axi_rlast(rlast), .m_axi_rvalid(rvalid)
+    );
+
+    // ---- memory with latency ----
+    logic [255:0] mem [logic [31:0]];
+    int LAT, WIN;
+
+    // read burst state
+    logic [29:0] r_addr;
+    int          r_beats, r_left, r_delay;
+    logic        r_active;
+
+    assign arready = !r_active;
+    assign awready = 1'b1;
+    assign wready  = 1'b1;
+
+    always @(posedge clk_axi or negedge rst_n) begin
+        if (!rst_n) begin
+            r_active <= 1'b0; rvalid <= 1'b0; rlast <= 1'b0;
+            bvalid <= 1'b0; r_left <= 0; r_delay <= 0;
+        end else begin
+            // writes: accepted immediately, B one cycle later
+            bvalid <= wvalid && wready && wlast;
+            if (wvalid && wready) begin
+                for (int b = 0; b < 32; b++)
+                    if (wstrb[b]) mem[{2'b0, awaddr} >> 5][b*8 +: 8] = wdata[b*8 +: 8];
+            end
+
+            rvalid <= 1'b0;
+            rlast  <= 1'b0;
+            if (arvalid && arready) begin
+                r_active <= 1'b1;
+                r_addr   <= araddr;
+                r_left   <= arlen + 1;
+                r_delay  <= LAT;
+            end else if (r_active) begin
+                if (r_delay > 0) begin
+                    r_delay <= r_delay - 1;
+                end else if (rready || !rvalid) begin
+                    // one beat per cycle once the first has landed, which is
+                    // what an EMIF does for an INCR burst
+                    rdata  <= mem.exists({2'b0, r_addr} >> 5) ? mem[{2'b0, r_addr} >> 5] : '0;
+                    rvalid <= 1'b1;
+                    rlast  <= (r_left == 1);
+                    r_addr <= r_addr + 30'd32;
+                    r_left <= r_left - 1;
+                    if (r_left == 1) r_active <= 1'b0;
+                end
+            end
+        end
+    end
+
+    // ---- where the cycles go ----
+    // Counted in the AXI domain because that is where the adapter lives.
+    longint cyc_total, cyc_arwait, cyc_rdata, cyc_reqstall;
+    always @(posedge clk_axi) begin
+        if (rst_n && busy) begin
+            cyc_total <= cyc_total + 1;
+            // engine asking, adapter unable to take it: the stall this is about
+            if (dut.u_axi.req_valid && !dut.u_axi.req_ready && !dut.u_axi.req_write)
+                cyc_reqstall <= cyc_reqstall + 1;
+            // AR issued, no data back yet: raw memory latency
+            if (dut.u_axi.ar_busy && !rvalid)
+                cyc_arwait <= cyc_arwait + 1;
+            if (rvalid) cyc_rdata <= cyc_rdata + 1;
+        end
+    end
+
+    int fd, addr;
+    byte byte_v;
+    longint t0, t1;
+
+    initial begin
+        if (!$value$plusargs("LAT=%d", LAT)) LAT = 40;
+        if (!$value$plusargs("WIN=%d", WIN)) WIN = 1;
+        cyc_total = 0; cyc_arwait = 0; cyc_rdata = 0; cyc_reqstall = 0;
+        start = 0;
+        @(posedge rst_n);
+        repeat (10) @(posedge clk_axi);
+
+        fd = $fopen("sface_blob.bin", "rb");
+        if (fd == 0) begin $display("BLAD: brak sface_blob.bin"); $finish; end
+        addr = 0;
+        while ($fread(byte_v, fd) == 1) begin
+            mem[(BLOB_BASE + addr) >> 5][((BLOB_BASE + addr) % 32)*8 +: 8] = byte_v;
+            addr++;
+        end
+        $fclose(fd);
+        $display("blob: %0d bajtow, opoznienie odczytu: %0d taktow AXI", addr, LAT);
+
+        fd = $fopen("input_int8.bin", "rb");
+        addr = 0;
+        while ($fread(byte_v, fd) == 1) begin
+            mem[(BUF_IN + addr) >> 5][((BUF_IN + addr) % 32)*8 +: 8] = byte_v;
+            addr++;
+        end
+        $fclose(fd);
+        $display("wejscie: %0d bajtow (rozwiniete)", addr);
+
+        @(posedge clk_axi);
+        start = 1;
+        t0 = $time;
+        wait (busy === 1'b1);
+        // A window, not the whole inference: 60ms of simulated time takes
+        // hours of wall clock, and the ratios are what this measures.
+        fork
+            wait (done === 1'b1);
+            #(WIN * 1ms);
+        join_any
+        t1 = $time;
+
+        $display("\n--- gdzie ida cykle (domena AXI, %0d MHz) ---", 310);
+        $display("  calosc          %0d cykli", cyc_total);
+        $display("  czekanie na AR  %0d (%0.1f%%)  <- surowe opoznienie pamieci",
+                 cyc_arwait, 100.0*cyc_arwait/cyc_total);
+        $display("  dane wracaja    %0d (%0.1f%%)", cyc_rdata, 100.0*cyc_rdata/cyc_total);
+        $display("  silnik zablokowany na adapterze %0d (%0.1f%%)",
+                 cyc_reqstall, 100.0*cyc_reqstall/cyc_total);
+        $display("  czas symulowany %0.2f ms, warstwa %0d, zapisanych slow %0d", (t1-t0)/1000000.0, layer, words_count);
+        $finish;
+    end
+
+    initial begin
+        #400ms;
+        $display("BLAD: timeout");
+        $finish;
+    end
+
+endmodule
