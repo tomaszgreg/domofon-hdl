@@ -31,7 +31,7 @@ module tb_domofon_cnn_memstall;
     end
 
     localparam logic [31:0] BLOB_BASE = 32'h0000_0000;
-    localparam logic [31:0] BUF_A     = 32'h00A0_0000;
+    logic [31:0] BUF_A_SEL;
     localparam logic [31:0] BUF_B     = 32'h00B0_0000;
     localparam logic [31:0] BUF_IN    = 32'h00C0_0000;
     localparam logic [31:0] BUF_OUT   = 32'h00F0_0000;
@@ -50,7 +50,7 @@ module tb_domofon_cnn_memstall;
     domofon_cnn_top dut (
         .clk_axi(clk_axi), .rst_n(rst_n), .clk_cnn(clk_cnn), .rst_cnn_n(rst_n),
         .cnn_start_seq(start),
-        .cnn_blob_base(BLOB_BASE), .cnn_bufa(BUF_A), .cnn_bufb(BUF_B),
+        .cnn_blob_base(BLOB_BASE), .cnn_bufa(BUF_A_SEL), .cnn_bufb(BUF_B),
         .cnn_bufin(BUF_IN), .cnn_bufout(BUF_OUT),
         .cnn_mem_addr(32'd0), .cnn_mem_wdata(32'd0),
         .cnn_mem_wseq(1'b0), .cnn_mem_rseq(1'b0), .cnn_mem_flush_seq(1'b0),
@@ -122,32 +122,48 @@ module tb_domofon_cnn_memstall;
     // ---- where the cycles go ----
     // Counted in the AXI domain because that is where the adapter lives.
     longint cyc_total, cyc_arwait, cyc_rdata, cyc_reqstall;
+    // Output beats written: progress that does not depend on which layer the
+    // engine happens to be in, which matters because YuNet's first layer is
+    // long enough to fill the whole window.
+    longint wr_beats;
     always @(posedge clk_axi) begin
         if (rst_n && busy) begin
             cyc_total <= cyc_total + 1;
-            // engine asking, adapter unable to take it: the stall this is about
-            if (dut.u_axi.req_valid && !dut.u_axi.req_ready && !dut.u_axi.req_write)
+            // The stall that matters is NOT req_valid && !req_ready -- the
+            // adapter accepts essentially every request, so that counter
+            // reads 0.0% and says nothing. What costs is the gap between
+            // accepting a read and returning its data.
+            if (dut.u_axi.single_pending || dut.u_axi.first_pending)
                 cyc_reqstall <= cyc_reqstall + 1;
             // AR issued, no data back yet: raw memory latency
             if (dut.u_axi.ar_busy && !rvalid)
                 cyc_arwait <= cyc_arwait + 1;
             if (rvalid) cyc_rdata <= cyc_rdata + 1;
+            if (wvalid && wready) wr_beats <= wr_beats + 1;
         end
     end
 
     int fd, addr;
+    string blob_file, in_file;
+    bit use_yunet = 0;
     byte byte_v;
     longint t0, t1;
 
     initial begin
         if (!$value$plusargs("LAT=%d", LAT)) LAT = 40;
         if (!$value$plusargs("WIN=%d", WIN)) WIN = 1;
-        cyc_total = 0; cyc_arwait = 0; cyc_rdata = 0; cyc_reqstall = 0;
+        cyc_total = 0; cyc_arwait = 0; cyc_rdata = 0; cyc_reqstall = 0; wr_beats = 0;
         start = 0;
         @(posedge rst_n);
         repeat (10) @(posedge clk_axi);
 
-        fd = $fopen("sface_blob.bin", "rb");
+        if (!$value$plusargs("BLOB=%s", blob_file)) blob_file = "sface_blob.bin";
+        if (!$value$plusargs("IN=%s", in_file))     in_file   = "input_int8.bin";
+        // YuNet places every activation inside one buffer via byte offsets;
+        // 3.75MB of it, which will not fit between SFace's A and B bases.
+        use_yunet = $test$plusargs("YUNET");
+        BUF_A_SEL = use_yunet ? 32'h0200_0000 : 32'h00A0_0000;
+        fd = $fopen(blob_file, "rb");
         if (fd == 0) begin $display("BLAD: brak sface_blob.bin"); $finish; end
         addr = 0;
         while ($fread(byte_v, fd) == 1) begin
@@ -157,7 +173,7 @@ module tb_domofon_cnn_memstall;
         $fclose(fd);
         $display("blob: %0d bajtow, opoznienie odczytu: %0d taktow AXI", addr, LAT);
 
-        fd = $fopen("input_int8.bin", "rb");
+        fd = $fopen(in_file, "rb");
         addr = 0;
         while ($fread(byte_v, fd) == 1) begin
             mem[(BUF_IN + addr) >> 5][((BUF_IN + addr) % 32)*8 +: 8] = byte_v;
@@ -183,9 +199,10 @@ module tb_domofon_cnn_memstall;
         $display("  czekanie na AR  %0d (%0.1f%%)  <- surowe opoznienie pamieci",
                  cyc_arwait, 100.0*cyc_arwait/cyc_total);
         $display("  dane wracaja    %0d (%0.1f%%)", cyc_rdata, 100.0*cyc_rdata/cyc_total);
-        $display("  silnik zablokowany na adapterze %0d (%0.1f%%)",
+        $display("  odczyt w locie, dane jeszcze nie wrocily %0d (%0.1f%%)",
                  cyc_reqstall, 100.0*cyc_reqstall/cyc_total);
-        $display("  czas symulowany %0.2f ms, warstwa %0d, zapisanych slow %0d", (t1-t0)/1000000.0, layer, words_count);
+        $display("  zapisane beaty wyniku %0d  <- przepustowosc", wr_beats);
+        $display("  czas symulowany %0.2f ms, warstwa %0d", (t1-t0)/1000000.0, layer);
         $finish;
     end
 
