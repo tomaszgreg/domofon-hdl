@@ -652,20 +652,35 @@ module domofon_cnn_engine #(
     //   ch = ((ky+1)*3 + (kx+1))*3 + c,  ky,kx in -1..1, c = 0..2 (BGR)
     // with zeros outside the image.
     // ------------------------------------------------------------------
-    localparam int XP_W       = 112;
-    localparam int XP_H       = 112;
-    localparam int XP_ROWBEATS = XP_W*4/32;              // 14 beats per row
-    localparam logic [31:0] XP_SRC_OFF = 32'h0008_0000;  // compact image sits here
+    // Source geometry is a runtime property now, not SFace's 112x112.
+    // XP_MAX_W only sizes the row caches; everything else comes from the
+    // blob header (source width/height) and layer 0's descriptor (the
+    // output grid, hence the stride).
+    localparam int XP_MAX_W = 640;
+    // Far enough past the expanded tensor that the source image cannot land
+    // inside it: YuNet's expansion is 1.97MB at 640x384, where the old
+    // 512KB offset put the source in the middle of its own output.
+    localparam logic [31:0] XP_SRC_OFF = 32'h0020_0000;
+
+    logic [10:0] xp_src_w, xp_src_h;   // input image, from the blob header
+    logic [10:0] xp_out_w, xp_out_h;   // expansion grid, from descriptor 0
+    logic        xp_stride2;           // 1 when the first conv strides by 2
+    logic        xp_done;              // expansion already ran this start
+    logic [12:0] xp_rowbeats;          // src_w*4/32 = src_w>>3
+    logic [31:0] xp_row_bytes;         // src_w*4
+    logic [10:0] xp_sx;                // source column = xp_x << stride
+    logic [10:0] xp_sy;                // source row    = xp_y << stride
+    logic [31:0] xp_dst_off;           // running output offset, no multiply
 
     logic [31:0] xp_dst_base, xp_src_base;
-    logic [6:0]  xp_y, xp_x;
+    logic [10:0] xp_y, xp_x;
     logic [1:0]  xp_slot;        // which of the 3 cached rows is loading
-    logic [3:0]  xp_beat;
+    logic [6:0]  xp_beat;
     logic [2:0]  xp_unp;
     logic [255:0] xp_beat_data;
-    logic [31:0] rowpix0 [XP_W];
-    logic [31:0] rowpix1 [XP_W];
-    logic [31:0] rowpix2 [XP_W];
+    logic [31:0] rowpix0 [XP_MAX_W];
+    logic [31:0] rowpix1 [XP_MAX_W];
+    logic [31:0] rowpix2 [XP_MAX_W];
     logic        xp_rowok [3];   // row in bounds (else the whole row reads 0)
     logic [23:0] xp_p [3][2];    // captured kx=-1 and kx=0 pixels per row
 
@@ -673,13 +688,17 @@ module domofon_cnn_engine #(
     // port during the sweep, and separate arrays is what makes Quartus
     // infer three independent M20Ks rather than one array it cannot
     // multi-port (registers would cost ~10k FFs, which do not fit at 94%).
-    logic [6:0]  xp_rd_idx;
+    // Read the SOURCE column, which is the output column times the stride.
+    // xp_sx is kept incrementally rather than multiplied here: a runtime
+    // product on a per-cycle path is the shape that has cost this engine
+    // three separate timing failures.
+    logic [9:0]  xp_rd_idx;
     logic [31:0] xp_q0, xp_q1, xp_q2;
     always_comb begin
         unique case (state)
-            X_SWEEP_A: xp_rd_idx = xp_x - 7'd1;
-            X_SWEEP_B: xp_rd_idx = xp_x;
-            default:   xp_rd_idx = xp_x + 7'd1;
+            X_SWEEP_A: xp_rd_idx = 10'(xp_sx) - 10'd1;
+            X_SWEEP_B: xp_rd_idx = 10'(xp_sx);
+            default:   xp_rd_idx = 10'(xp_sx) + 10'd1;
         endcase
     end
     always_ff @(posedge clk) begin
@@ -689,15 +708,19 @@ module domofon_cnn_engine #(
     end
 
     // row index currently being loaded, and whether it is inside the image
-    wire signed [8:0] xp_row_idx = 9'(xp_y) - 9'sd1 + 9'({7'd0, xp_slot});
-    wire              xp_row_inb = (xp_row_idx >= 9'sd0) && (xp_row_idx < 9'sd112);
+    wire signed [12:0] xp_row_idx = 13'(xp_sy) - 13'sd1 + 13'({11'd0, xp_slot});
+    wire               xp_row_inb = (xp_row_idx >= 13'sd0) &&
+                                    (xp_row_idx < 13'(xp_src_h));
 
     // row-cache write port. Kept in its own block so Quartus infers three
     // simple dual-port M20Ks (one write, one read each); folding these
     // writes into the big FSM case tends to push them into registers,
     // which at ~10k FFs would not fit.
     wire        xp_wr_en   = (state == X_LOAD_UNP);
-    wire [6:0]  xp_wr_idx  = {xp_beat[3:0], xp_unp};      // beat*8 + unp
+    // Still a concatenation, only wider: the write address must stay in this
+    // form or Quartus stops inferring M20Ks and drops the arrays into
+    // registers, which do not fit.
+    wire [9:0]  xp_wr_idx  = {xp_beat[6:0], xp_unp};      // beat*8 + unp
     wire [31:0] xp_wr_data = xp_beat_data[{26'd0, xp_unp} * 32 +: 32];
     always_ff @(posedge clk) begin
         if (xp_wr_en && xp_slot == 2'd0) rowpix0[xp_wr_idx] <= xp_wr_data;
@@ -723,7 +746,7 @@ module domofon_cnn_engine #(
                         xp_word[(ky*3 + kx)*24 +: 24] = xp_p[ky][0];
                     else if (kx == 1)
                         xp_word[(ky*3 + kx)*24 +: 24] = xp_p[ky][1];
-                    else if (xp_x != 7'(XP_W-1))
+                    else if (11'(xp_sx) + 11'd1 < xp_src_w)
                         xp_word[(ky*3 + kx)*24 +: 24] = xp_qb[ky];
                 end
             end
@@ -800,18 +823,15 @@ module domofon_cnn_engine #(
                         busy <= 1'b1;
                         layer <= '0;
                         collect_reset <= 1'b1;
-                        if (cfg_bufin[0]) begin
-                            // im2col pre-pass first; S_HDR runs after it
-                            xp_dst_base <= cfg_bufin & ~32'd31;
-                            xp_src_base <= (cfg_bufin & ~32'd31) + XP_SRC_OFF;
-                            xp_y <= '0; xp_x <= '0;
-                            xp_slot <= '0; xp_beat <= '0; xp_unp <= '0;
-                            state <= X_LOAD_RD;
-                        end else begin
-                            rd_req <= 1'b1;
-                            rd_addr <= cfg_blob_base;
-                            state <= S_HDR;
-                        end
+                        // Header first, always. The expansion needs the
+                        // source geometry (header) and the output grid
+                        // (descriptor 0) to know its stride, and neither is
+                        // available before they are read -- which is why the
+                        // pre-pass used to be locked to SFace's 112x112.
+                        xp_done <= 1'b0;
+                        rd_req <= 1'b1;
+                        rd_addr <= cfg_blob_base;
+                        state <= S_HDR;
                     end
                 end
 
@@ -835,8 +855,8 @@ module domofon_cnn_engine #(
                         end else begin
                             xp_rowok[xp_slot] <= 1'b1;
                             rd_addr <= xp_src_base
-                                       + 32'($unsigned(xp_row_idx)) * 32'(XP_W*4)
-                                       + {24'd0, xp_beat, 5'd0};
+                                       + 32'($unsigned(xp_row_idx)) * xp_row_bytes
+                                       + {20'd0, xp_beat, 5'd0};
                             rd_req  <= 1'b1;
                         end
                     end else if (rd_done) begin
@@ -851,7 +871,7 @@ module domofon_cnn_engine #(
                 X_LOAD_UNP: begin
                     xp_unp <= xp_unp + 3'd1;
                     if (xp_unp == 3'd7) begin
-                        if (xp_beat == 4'(XP_ROWBEATS-1)) begin
+                        if (13'(xp_beat) == xp_rowbeats - 13'd1) begin
                             xp_beat <= '0;
                             if (xp_slot == 2'd2) begin
                                 xp_slot <= '0;
@@ -862,7 +882,7 @@ module domofon_cnn_engine #(
                                 state   <= X_LOAD_RD;
                             end
                         end else begin
-                            xp_beat <= xp_beat + 4'd1;
+                            xp_beat <= xp_beat + 7'd1;
                             state   <= X_LOAD_RD;
                         end
                     end
@@ -872,9 +892,9 @@ module domofon_cnn_engine #(
                 // cycle; the write drain is slower than this anyway.
                 X_SWEEP_A: state <= X_SWEEP_B;
                 X_SWEEP_B: begin
-                    xp_p[0][0] <= (xp_x == 7'd0) ? 24'd0 : xp_q0[23:0];
-                    xp_p[1][0] <= (xp_x == 7'd0) ? 24'd0 : xp_q1[23:0];
-                    xp_p[2][0] <= (xp_x == 7'd0) ? 24'd0 : xp_q2[23:0];
+                    xp_p[0][0] <= (xp_sx == 11'd0) ? 24'd0 : xp_q0[23:0];
+                    xp_p[1][0] <= (xp_sx == 11'd0) ? 24'd0 : xp_q1[23:0];
+                    xp_p[2][0] <= (xp_sx == 11'd0) ? 24'd0 : xp_q2[23:0];
                     state <= X_SWEEP_C;
                 end
                 X_SWEEP_C: begin
@@ -887,19 +907,25 @@ module domofon_cnn_engine #(
                     if (of_room) begin
                         xp_push      <= 1'b1;
                         xp_push_data <= xp_word;
-                        xp_push_addr <= xp_dst_base
-                                        + ((32'(xp_y) * 32'(XP_W)) + 32'(xp_x)) * 32'd32;
-                        if (xp_x == 7'(XP_W-1)) begin
-                            xp_x <= '0;
-                            if (xp_y == 7'(XP_H-1)) state <= X_DRAIN;
+                        // Running offset instead of (y*out_w + x)*32: the
+                        // output is contiguous, so one add replaces a
+                        // per-pixel product against a runtime width.
+                        xp_push_addr <= xp_dst_base + xp_dst_off;
+                        xp_dst_off   <= xp_dst_off + 32'd32;
+                        if (11'(xp_x) + 11'd1 == xp_out_w) begin
+                            xp_x  <= '0;
+                            xp_sx <= '0;
+                            if (11'(xp_y) + 11'd1 == xp_out_h) state <= X_DRAIN;
                             else begin
-                                xp_y    <= xp_y + 7'd1;
+                                xp_y    <= xp_y + 11'd1;
+                                xp_sy   <= xp_stride2 ? xp_sy + 11'd2 : xp_sy + 11'd1;
                                 xp_slot <= '0;
                                 xp_beat <= '0;
                                 state   <= X_LOAD_RD;
                             end
                         end else begin
-                            xp_x  <= xp_x + 7'd1;
+                            xp_x  <= xp_x + 11'd1;
+                            xp_sx <= xp_stride2 ? xp_sx + 11'd2 : xp_sx + 11'd1;
                             state <= X_SWEEP_A;
                         end
                     end
@@ -908,6 +934,7 @@ module domofon_cnn_engine #(
                 // (B responses included) before the blob starts
                 X_DRAIN: begin
                     if (of_empty && !req_valid && mem_wr_idle) begin
+                        xp_done <= 1'b1;
                         rd_req  <= 1'b1;
                         rd_addr <= cfg_blob_base;
                         state   <= S_HDR;
@@ -916,6 +943,12 @@ module domofon_cnn_engine #(
                 S_HDR: begin
                     if (rd_done) begin
                         n_layers <= rd_data[64 +: 32];
+                        // header fields 4/5/6: in_c at 0x10, in_h at 0x14,
+                        // in_w at 0x18 -- all inside this one 32B read.
+                        xp_src_h     <= 11'(rd_data[160 +: 32]);
+                        xp_src_w     <= 11'(rd_data[192 +: 32]);
+                        xp_rowbeats  <= 13'(rd_data[192 +: 32] >> 3);   // w*4/32
+                        xp_row_bytes <= rd_data[192 +: 32] << 2;
                         rd_addr <= cfg_blob_base + 32'd64;
                         state <= S_DESC_LO;
                     end
@@ -949,7 +982,28 @@ module domofon_cnn_engine #(
                         d_dst_off  <= rd_data[192 +: 32];
                         d_src2_off <= rd_data[224 +: 32];
                         rd_req <= 1'b0;
-                        state <= S_DERIVE;
+                        // Descriptor 0 of a lowered dense 3x3 carries the
+                        // OUTPUT grid in d_in_h/d_in_w, so the stride is the
+                        // ratio against the header's source height. Only 1
+                        // and 2 exist in practice; anything else would be a
+                        // network this pre-pass was never built for, so it
+                        // runs unexpanded rather than guessing.
+                        if (cfg_bufin[0] && !xp_done && layer == '0 &&
+                            (11'(d_in_h) == xp_src_h ||
+                             11'(d_in_h) == (xp_src_h >> 1))) begin
+                            xp_out_h    <= 11'(d_in_h);
+                            xp_out_w    <= 11'(d_in_w);
+                            xp_stride2  <= (11'(d_in_h) != xp_src_h);
+                            xp_dst_base <= cfg_bufin & ~32'd31;
+                            xp_src_base <= (cfg_bufin & ~32'd31) + XP_SRC_OFF;
+                            xp_dst_off  <= '0;
+                            xp_y <= '0; xp_x <= '0;
+                            xp_sy <= '0; xp_sx <= '0;
+                            xp_slot <= '0; xp_beat <= '0; xp_unp <= '0;
+                            state <= X_LOAD_RD;
+                        end else begin
+                            state <= S_DERIVE;
+                        end
                     end
                 end
                 // per-layer derived values -- split across 5 cycles so the

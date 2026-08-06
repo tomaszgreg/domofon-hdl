@@ -111,7 +111,7 @@ module tb_domofon_cnn_engine_realL01;
     localparam logic [31:0] BUF_A     = 32'h00A0_0000;
     localparam logic [31:0] BUF_B     = 32'h00B0_0000;
     localparam logic [31:0] BUF_IN    = 32'h00C0_0000;
-    localparam logic [31:0] XP_SRC_OFF = 32'h0008_0000;  // matches the engine
+    localparam logic [31:0] XP_SRC_OFF = 32'h0020_0000;  // matches the engine
     localparam logic [31:0] BUF_OUT   = 32'h00D0_0000;
 
     int errors = 0;
