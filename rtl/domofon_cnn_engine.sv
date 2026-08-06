@@ -671,6 +671,15 @@ module domofon_cnn_engine #(
     logic [10:0] xp_sx;                // source column = xp_x << stride
     logic [10:0] xp_sy;                // source row    = xp_y << stride
     logic [31:0] xp_dst_off;           // running output offset, no multiply
+    // Address of the CURRENT output row's centre source row, advanced by
+    // stride*row_bytes once per output row. The three cached rows are then
+    // this minus, plus or exactly one row_bytes -- a 3-way mux.
+    //
+    // This replaces xp_row_idx * xp_row_bytes, which was a runtime product
+    // feeding rd_addr in the same cycle and cost -3.194ns on clk_cnn with
+    // 266 failing endpoints. The multiply was harmless while the width was
+    // a compile-time constant; making the geometry runtime made it real.
+    logic [31:0] xp_row0_addr;
 
     logic [31:0] xp_dst_base, xp_src_base;
     logic [10:0] xp_y, xp_x;
@@ -854,8 +863,9 @@ module domofon_cnn_engine #(
                             end
                         end else begin
                             xp_rowok[xp_slot] <= 1'b1;
-                            rd_addr <= xp_src_base
-                                       + 32'($unsigned(xp_row_idx)) * xp_row_bytes
+                            rd_addr <= (xp_slot == 2'd0 ? xp_row0_addr - xp_row_bytes :
+                                        xp_slot == 2'd1 ? xp_row0_addr :
+                                                          xp_row0_addr + xp_row_bytes)
                                        + {20'd0, xp_beat, 5'd0};
                             rd_req  <= 1'b1;
                         end
@@ -919,6 +929,9 @@ module domofon_cnn_engine #(
                             else begin
                                 xp_y    <= xp_y + 11'd1;
                                 xp_sy   <= xp_stride2 ? xp_sy + 11'd2 : xp_sy + 11'd1;
+                                xp_row0_addr <= xp_stride2
+                                              ? xp_row0_addr + {xp_row_bytes[30:0], 1'b0}
+                                              : xp_row0_addr + xp_row_bytes;
                                 xp_slot <= '0;
                                 xp_beat <= '0;
                                 state   <= X_LOAD_RD;
@@ -995,8 +1008,9 @@ module domofon_cnn_engine #(
                             xp_out_w    <= 11'(d_in_w);
                             xp_stride2  <= (11'(d_in_h) != xp_src_h);
                             xp_dst_base <= cfg_bufin & ~32'd31;
-                            xp_src_base <= (cfg_bufin & ~32'd31) + XP_SRC_OFF;
-                            xp_dst_off  <= '0;
+                            xp_src_base  <= (cfg_bufin & ~32'd31) + XP_SRC_OFF;
+                            xp_row0_addr <= (cfg_bufin & ~32'd31) + XP_SRC_OFF;
+                            xp_dst_off   <= '0;
                             xp_y <= '0; xp_x <= '0;
                             xp_sy <= '0; xp_sx <= '0;
                             xp_slot <= '0; xp_beat <= '0; xp_unp <= '0;
