@@ -107,6 +107,10 @@ module domofon_edge_accel_mm #(
   localparam logic [1:0] UP_SEND  = 2'd2;
   localparam logic [1:0] UP_WAIT  = 2'd3;
 
+  logic [31:0] cnn_dma_group;
+  logic [31:0] cnn_dma_stride;
+  logic [31:0] cnn_dma_in_group;
+
   logic [31:0] cnn_dma_count;
   logic [31:0] cnn_dma_left;
   logic [31:0] cnn_dma_word;
@@ -228,6 +232,19 @@ module domofon_edge_accel_mm #(
   // the CSR trickle writes at 412 ns/word, which for YuNet's 0.94MB compact
   // input is ~97ms -- against ~7ms for reading its results back. Optimising
   // the readback first was the wrong end, and only measuring said so.
+  // Strided readback: fetch GROUP consecutive words, then skip STRIDE bytes.
+  //
+  // The detector's heads are stored NHWC with each pixel padded to a 32-byte
+  // tile, and they use 1, 4 or 10 of those channels. A classification head
+  // is therefore 31/32 padding, and reading it contiguously spends 7.5ms
+  // fetching 122KB to use 3.8KB of it. With GROUP/STRIDE the same head costs
+  // 960 reads instead of 30720.
+  //
+  // GROUP=0 or STRIDE=0 means "contiguous", so an existing caller that sets
+  // neither behaves exactly as before.
+  localparam logic [5:0] ADDR_CNN_DMA_GROUP  = 6'h33;
+  localparam logic [5:0] ADDR_CNN_DMA_STRIDE = 6'h34;
+
   localparam logic [5:0] ADDR_CNN_UP_COUNT = 6'h31;
   localparam logic [5:0] ADDR_CNN_UP_CTRL  = 6'h32;
 
@@ -275,6 +292,7 @@ module domofon_edge_accel_mm #(
   localparam int CAP_BIT_HOUGH_GEN2   = 3;  // BRAM-accumulator Hough voter
   localparam int CAP_BIT_CNN_RESULT_DMA = 4;  // ADDR_CNN_DMA_* burst readback
   localparam int CAP_BIT_CNN_UPLOAD_DMA = 5;  // ADDR_CNN_UP_* burst upload
+  localparam int CAP_BIT_CNN_DMA_STRIDE = 6;  // ADDR_CNN_DMA_GROUP/STRIDE
 
   localparam logic [31:0] FPGA_CAPS =
         (32'd1 << CAP_BIT_CNN_ENGINE)
@@ -282,7 +300,8 @@ module domofon_edge_accel_mm #(
       | (32'd1 << CAP_BIT_CNN_RAW_FC)
       | (32'd1 << CAP_BIT_HOUGH_GEN2)
       | (32'd1 << CAP_BIT_CNN_RESULT_DMA)
-      | (32'd1 << CAP_BIT_CNN_UPLOAD_DMA);
+      | (32'd1 << CAP_BIT_CNN_UPLOAD_DMA)
+      | (32'd1 << CAP_BIT_CNN_DMA_STRIDE);
 
   wire cnn_dma_start = avs_write && (avs_address == ADDR_CNN_DMA_CTRL) && avs_writedata[0];
   wire rack_edge = rack_sync[2] ^ rack_sync[1];
@@ -410,6 +429,7 @@ module domofon_edge_accel_mm #(
       cnn_dma_state <= DMA_IDLE;
       cnn_dma_left  <= 32'd0;
       cnn_dma_word  <= 32'd0;
+      cnn_dma_in_group <= 32'd1;
       cnn_dma_busy  <= 1'b0;
       dma_valid_r   <= 1'b0;
       dma_sop_r     <= 1'b0;
@@ -426,6 +446,7 @@ module domofon_edge_accel_mm #(
           if (cnn_dma_start && cnn_dma_count != 32'd0) begin
             cnn_dma_left  <= cnn_dma_count;
             cnn_dma_mem_addr  <= cnn_csr_mem_addr;
+            cnn_dma_in_group  <= 32'd1;
             cnn_dma_busy  <= 1'b1;
             dma_sop_r     <= 1'b1;
             cnn_dma_state <= DMA_REQ;
@@ -457,7 +478,17 @@ module domofon_edge_accel_mm #(
           if (ast_hough_ready) begin
             dma_valid_r  <= 1'b0;
             dma_sop_r    <= 1'b0;
-            cnn_dma_mem_addr <= cnn_dma_mem_addr + 32'd4;
+            // Contiguous unless both knobs are set, so a caller that
+            // configures neither is byte-for-byte the old behaviour.
+            if (cnn_dma_group != 32'd0 && cnn_dma_stride != 32'd0 &&
+                cnn_dma_in_group >= cnn_dma_group) begin
+              cnn_dma_mem_addr <= (cnn_dma_mem_addr - ((cnn_dma_group - 32'd1) << 2))
+                                  + cnn_dma_stride;
+              cnn_dma_in_group <= 32'd1;
+            end else begin
+              cnn_dma_mem_addr <= cnn_dma_mem_addr + 32'd4;
+              cnn_dma_in_group <= cnn_dma_in_group + 32'd1;
+            end
             cnn_dma_left <= cnn_dma_left - 32'd1;
             if (cnn_dma_left == 32'd1) begin
               cnn_dma_busy  <= 1'b0;
@@ -668,6 +699,8 @@ module domofon_edge_accel_mm #(
       cnn_up_count <= 32'd0;
       cnn_csr_mem_rseq <= 1'b0;
       cnn_dma_count <= 32'd0;
+      cnn_dma_group <= 32'd0;
+      cnn_dma_stride <= 32'd0;
       cnn_mem_flush_seq <= 1'b0;
     end else begin
       if (frame_start_accept) begin
@@ -754,6 +787,8 @@ module domofon_edge_accel_mm #(
           end
           ADDR_CNN_DMA_COUNT: cnn_dma_count <= avs_writedata;
           ADDR_CNN_UP_COUNT:  cnn_up_count  <= avs_writedata;
+          ADDR_CNN_DMA_GROUP:  cnn_dma_group  <= avs_writedata;
+          ADDR_CNN_DMA_STRIDE: cnn_dma_stride <= avs_writedata;
           ADDR_CNN_MEM_CMD: begin
             if (avs_writedata[0])
               cnn_csr_mem_rseq <= ~cnn_csr_mem_rseq;
@@ -818,6 +853,8 @@ module domofon_edge_accel_mm #(
         ADDR_CNN_DMA_COUNT: avs_readdata = cnn_dma_count;
         ADDR_CNN_DMA_CTRL:  avs_readdata = {30'd0, cnn_dma_busy, 1'b0};
         ADDR_CNN_UP_COUNT:  avs_readdata = cnn_up_count;
+        ADDR_CNN_DMA_GROUP:  avs_readdata = cnn_dma_group;
+        ADDR_CNN_DMA_STRIDE: avs_readdata = cnn_dma_stride;
         ADDR_CNN_UP_CTRL:   avs_readdata = {30'd0, cnn_up_busy, 1'b0};
         ADDR_CNN_MEM_RDATA: avs_readdata = cnn_mem_rdata;
         ADDR_CNN_WORDS:     avs_readdata = cnn_words_count;

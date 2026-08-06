@@ -31,6 +31,8 @@ module tb_domofon_cnn_result_dma;
   localparam logic [5:0] ADDR_CNN_DMA_COUNT = 6'h2f;
   localparam logic [5:0] ADDR_CNN_DMA_CTRL  = 6'h30;
   localparam logic [5:0] ADDR_FPGA_CAPS     = 6'h2e;
+  localparam logic [5:0] ADDR_CNN_DMA_GROUP  = 6'h33;
+  localparam logic [5:0] ADDR_CNN_DMA_STRIDE = 6'h34;
 
   localparam logic [31:0] BASE = 32'h0100_0000;
 
@@ -116,6 +118,44 @@ module tb_domofon_cnn_result_dma;
   end
 
   int errors = 0;
+
+  // Strided variant: GROUP words, then skip to the next STRIDE boundary.
+  // Checks the addresses the FSM actually walked, because a stride that is
+  // off by one group returns a full, plausible, wrong tensor.
+  task automatic run_strided(input int n, input int group, input int stride,
+                             input string label);
+    logic [31:0] want;
+    int guard, idx;
+    seen.delete();
+    sop_count = 0;
+    eop_count = 0;
+    csr_write(ADDR_CNN_MEM_ADDR, BASE);
+    csr_write(ADDR_CNN_DMA_GROUP, group);
+    csr_write(ADDR_CNN_DMA_STRIDE, stride);
+    csr_write(ADDR_CNN_DMA_COUNT, n);
+    csr_write(ADDR_CNN_DMA_CTRL, 32'd1);
+    guard = 0;
+    while (seen.size() < n && guard < 200000) begin
+      @(posedge clk);
+      guard++;
+    end
+    csr_write(ADDR_CNN_DMA_GROUP, 32'd0);
+    csr_write(ADDR_CNN_DMA_STRIDE, 32'd0);
+    if (seen.size() != n) begin
+      $display("BLAD [%s]: dostano %0d slow z %0d", label, seen.size(), n);
+      errors++;
+      return;
+    end
+    for (int i = 0; i < n; i++) begin
+      want = expected(BASE + 32'((i / group) * stride + (i % group) * 4));
+      if (seen[i] !== want) begin
+        $display("BLAD [%s]: slowo %0d = %08x, oczekiwano %08x", label, i, seen[i], want);
+        errors++;
+        return;
+      end
+    end
+    $display("OK [%s]: %0d slow, grupa %0d, krok %0d B", label, n, group, stride);
+  endtask
 
   task automatic run_burst(input int n, input bit stall, input string label);
     logic [31:0] rd;
@@ -203,6 +243,13 @@ module tb_domofon_cnn_result_dma;
 
     ast_hough_ready = 1'b1;
     run_burst(1, 0, "pojedyncze slowo");
+
+    // Exactly the detector's two access shapes: one word per 32B tile (a
+    // classification head) and three (a keypoint head).
+    run_strided(64, 1, 32, "krok 32B, grupa 1");
+    run_strided(48, 3, 32, "krok 32B, grupa 3");
+    // And a stride equal to the group must behave like a contiguous burst.
+    run_strided(32, 8, 32, "krok rowny grupie");
 
     if (errors == 0) $display("\nWSZYSTKIE TESTY PRZESZLY");
     else             $display("\nBLEDOW: %0d", errors);
