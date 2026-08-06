@@ -293,6 +293,8 @@ module domofon_edge_accel_mm #(
   localparam int CAP_BIT_CNN_RESULT_DMA = 4;  // ADDR_CNN_DMA_* burst readback
   localparam int CAP_BIT_CNN_UPLOAD_DMA = 5;  // ADDR_CNN_UP_* burst upload
   localparam int CAP_BIT_CNN_DMA_STRIDE = 6;  // ADDR_CNN_DMA_GROUP/STRIDE
+  localparam int CAP_BIT_CNN_EXPAND_ANY = 7;  // im2col pre-pass reads its
+                                              // geometry from the blob
 
   localparam logic [31:0] FPGA_CAPS =
         (32'd1 << CAP_BIT_CNN_ENGINE)
@@ -301,7 +303,8 @@ module domofon_edge_accel_mm #(
       | (32'd1 << CAP_BIT_HOUGH_GEN2)
       | (32'd1 << CAP_BIT_CNN_RESULT_DMA)
       | (32'd1 << CAP_BIT_CNN_UPLOAD_DMA)
-      | (32'd1 << CAP_BIT_CNN_DMA_STRIDE);
+      | (32'd1 << CAP_BIT_CNN_DMA_STRIDE)
+      | (32'd1 << CAP_BIT_CNN_EXPAND_ANY);
 
   wire cnn_dma_start = avs_write && (avs_address == ADDR_CNN_DMA_CTRL) && avs_writedata[0];
   wire rack_edge = rack_sync[2] ^ rack_sync[1];
