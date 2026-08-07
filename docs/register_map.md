@@ -189,6 +189,51 @@ podlaczonym do `emif_io96b_lpddr4` przez natywny AXI4 (patrz
 dla tych trzech PIO** — dostep tylko przez `/dev/mem` (patrz
 `prototyp/cmd/lpddr4btest`), nie przez `/dev/uio0`.
 
+## Preprocesor wejscia detektora (`domofon_cnn_preproc`)
+
+Rejestry w `accel_csr`, od `0x d4` -- pierwsze wolne miejsce za blokiem CNN
+(ostatni to `CNN_DMA_STRIDE` pod `0xd0`).
+
+Preprocesor buduje w tkaninie to, co dzis liczy host dla kazdej klatki:
+`cvtColor(I420->BGR)`, `resize(INTER_AREA)` do 640x360 i kwantyzacje do int8,
+zapisujac wynik prosto tam, gdzie silnik go czyta. Rownowaznosc z torem hosta
+jest przypieta co do bajtu przez `scripts/preproc_model.py`.
+
+| Adres lokalny | Nazwa | Kierunek | Opis |
+| --- | --- | --- | --- |
+| `0xd4` | `PREPROC_CTRL` | R/W | bit0 `enable`, bit1 `lut_rewind` (zapis 1 zeruje wskaznik tablicy, samoczyszczacy) |
+| `0xd8` | `PREPROC_BASE` | R/W | Adres bajtowy wyjscia w przestrzeni pamieci CNN; w praktyce `YUNET_BUF_IN + CNN_COMPACT_OFF` |
+| `0xdc` | `PREPROC_LUT` | W | Cztery kolejne wpisy tablicy kwantyzacji na zapis, bajt 0 pod najnizszym adresem; wskaznik inkrementuje sie sam |
+| `0xe0` | `PREPROC_STATUS` | R | bit0 `busy`, bit1 `wr_drained`, bit2 `geom_mismatch` |
+
+### `PREPROC_CTRL`
+
+`enable` jest rejestrem, nie stala -- inaczej synteza usunelaby caly blok i
+build mierzylby projekt, w ktorym preprocesora nie ma.
+
+### `PREPROC_LUT`
+
+2296 wpisow, cztery na zapis, czyli 574 zapisy raz na starcie. Tablica sklada
+usrednienie 3x3 i kwantyzacje: suma dziewieciu bajtow ma tyle wlasnie mozliwych
+wartosci. Liczy ja host, bo juz ja liczy dla siebie -- dzieki temu odwrotnosc
+skali wejsciowej bloba nie wchodzi do tkaniny wcale i nie ma drugiej definicji
+kwantyzatora, ktora mogla by sie rozjechac z pierwsza.
+
+### `PREPROC_STATUS`
+
+`wr_drained` jest warunkiem startu silnika, nie diagnostyka. Preprocesor
+produkuje WEJSCIE detektora, wiec host nie moze uruchomic silnika, zanim
+zapisy nie wyladuja. Z tego samego powodu preprocesor nigdy nie rywalizuje z
+silnikiem o port pamieci: konczy, zanim tamten rusza.
+
+`geom_mismatch` zapala sie, gdy `FRAME_SIZE` nie odpowiada geometrii, pod
+ktora blok zostal zsyntezowany (1920x1080). Blok wtedy nie rusza. Geometria
+jest parametrem kompilacji, bo z niej wynikaja glebokosci buforow i podzial
+adresu; ciche liczenie czegokolwiek przy innym rozmiarze bylo by gorsze niz
+odmowa.
+
+## LPDDR4B (drugi kanal pamieci)
+
 | Adres lokalny | Nazwa | Kierunek | Opis |
 | --- | --- | --- | --- |
 | `0x10090` | `LPDDR4B_CTRL_PIO` | W (1 bit) | Zbocze narastajace uruchamia nowy przebieg testu zapis/odczyt w `domofon_lpddr4b_bringup_master` |
