@@ -162,6 +162,7 @@ def main():
               f"identycznych={100 * (d == 0).mean():.4f}%, niezgodnych={int((d != 0).sum())}")
         if args.dump:
             os.makedirs(args.dump, exist_ok=True)
+            sum_lut(args.in_scale).tofile(os.path.join(args.dump, "quant_lut.bin"))
             interleave(y, u, v).tofile(os.path.join(args.dump, f"{name}_in.bin"))
             b.astype(np.int8).tofile(os.path.join(args.dump, f"{name}_out.bin"))
 
