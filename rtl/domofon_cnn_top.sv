@@ -336,8 +336,42 @@ module domofon_cnn_top (
         if (!rst_n) eng_owns <= 1'b0;
         else        eng_owns <= eng_busy;
     end
+    // The pre-processor's request reaches this mux from the other side of the
+    // die: its CDC lives in golden_top, next to the accelerator's clock, while
+    // the AXI adapter is here. A mux settles when its LAST input arrives, so a
+    // far-away input delays the engine's path through the same mux -- measured
+    // as 71 endpoints failing on the 310MHz clock, none of them the
+    // pre-processor's own.
+    //
+    // One entry of buffering fixes it and costs the block nothing: it is the
+    // only client with no deadline. Standard skid discipline -- the entry is
+    // free when it is empty or being drained this cycle, and if both happen at
+    // once the accept wins, which is a back-to-back handoff.
+    logic         pre_q_valid;
+    logic [31:0]  pre_q_addr;
+    logic [255:0] pre_q_wdata;
+    logic [31:0]  pre_q_wstrb;
+
     wire          sel_engine = eng_owns && eng_req_valid;
-    wire          sel_pre    = !sel_engine && pre_req_valid;
+    wire          sel_pre    = !sel_engine && pre_q_valid;
+    wire          pre_q_free = !pre_q_valid || (sel_pre && port_ready);
+
+    always_ff @(posedge clk_axi or negedge rst_n) begin
+        if (!rst_n) begin
+            pre_q_valid <= 1'b0;
+            pre_q_addr  <= '0;
+            pre_q_wdata <= '0;
+            pre_q_wstrb <= '0;
+        end else begin
+            if (sel_pre && port_ready) pre_q_valid <= 1'b0;
+            if (pre_req_valid && pre_q_free) begin
+                pre_q_valid <= 1'b1;
+                pre_q_addr  <= pre_req_addr;
+                pre_q_wdata <= pre_req_wdata;
+                pre_q_wstrb <= pre_req_wstrb;
+            end
+        end
+    end
 
     domofon_cnn_mem_cdc u_mem_cdc (
         .clk_cnn(clk_cnn), .rst_cnn_n(rst_cnn_n_sync),
@@ -364,18 +398,18 @@ module domofon_cnn_top (
 
     // shared adapter port: engine owns it while busy, loader otherwise
     wire         req_valid  = sel_engine ? eng_req_valid :
-                              sel_pre    ? pre_req_valid : ld_req_valid;
+                              sel_pre    ? pre_q_valid   : ld_req_valid;
     wire         req_write  = sel_engine ? eng_req_write :
                               sel_pre    ? 1'b1          : ld_req_write;
     wire [31:0]  req_addr   = sel_engine ? eng_req_addr  :
-                              sel_pre    ? pre_req_addr  : ld_req_addr;
+                              sel_pre    ? pre_q_addr    : ld_req_addr;
     wire [255:0] req_wdata  = sel_engine ? eng_req_wdata :
-                              sel_pre    ? pre_req_wdata : ld_req_wdata;
+                              sel_pre    ? pre_q_wdata   : ld_req_wdata;
     wire [31:0]  req_wstrb  = sel_engine ? eng_req_wstrb :
-                              sel_pre    ? pre_req_wstrb : ld_req_wstrb;
+                              sel_pre    ? pre_q_wstrb   : ld_req_wstrb;
     wire         req_hint   = sel_engine ? eng_req_seq_hint : 1'b0;
 
-    assign pre_req_ready = sel_pre && port_ready;
+    assign pre_req_ready = pre_q_free;
     assign pre_wr_idle   = port_wr_idle;
 
     domofon_cnn_axi u_axi (
