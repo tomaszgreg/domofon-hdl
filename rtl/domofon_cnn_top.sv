@@ -319,7 +319,23 @@ module domofon_cnn_top (
     // duty cycle leaves in every gap between its writes. A client that wrote
     // back to back would hold that barrier shut; this one cannot, because the
     // pixel rate it is fed at is what paces it.
-    wire          eng_owns   = eng_busy;
+    // eng_busy arrives here as the second stage of a synchronizer with wide
+    // fanout, and the grant it feeds now has an AND in front of it that the
+    // wholesale version did not. On a 310MHz clock that closed at +0.013ns
+    // before, one extra level was enough: 8 endpoints failed at -0.031ns from
+    // eng_busy_axi_sync[1] into the AXI adapter's prefetch address.
+    //
+    // A register of its own costs nothing that matters. Ownership is
+    // quasi-static -- it holds for the 54ms of an inference -- so moving its
+    // edges one clk_axi cycle later only means the pre-processor keeps its
+    // grant one cycle into a run and the loader waits one cycle after one.
+    // Responses cannot be affected: the first one of a run is many cycles
+    // behind the first request, which is itself behind eng_busy rising.
+    logic eng_owns;
+    always_ff @(posedge clk_axi or negedge rst_n) begin
+        if (!rst_n) eng_owns <= 1'b0;
+        else        eng_owns <= eng_busy;
+    end
     wire          sel_engine = eng_owns && eng_req_valid;
     wire          sel_pre    = !sel_engine && pre_req_valid;
 

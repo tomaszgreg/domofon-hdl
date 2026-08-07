@@ -47,7 +47,22 @@ module tb_domofon_cnn_memstall;
     logic [31:0]  wstrb;
     logic         wvalid, wready, wlast, rvalid, rready, rlast, bvalid, bready;
 
+    // Pre-processor client. It writes the NEXT detection's input while the
+    // engine runs this one -- the two are concurrent by design, since the host
+    // starts SFace inside the same frame pass the pre-processor feeds off.
+    // Nothing else simulates that overlap, and leaving these ports
+    // unconnected made pre_req_valid an X that poisoned the arbiter.
+    logic         pre_req_valid;
+    wire          pre_req_ready;
+    logic [31:0]  pre_req_addr;
+    logic [255:0] pre_req_wdata;
+    int           pre_sent, pre_landed, pre_gap;
+    bit           pre_on;
+
     domofon_cnn_top dut (
+        .pre_req_valid(pre_req_valid), .pre_req_ready(pre_req_ready),
+        .pre_req_addr(pre_req_addr), .pre_req_wdata(pre_req_wdata),
+        .pre_req_wstrb(32'hffff_ffff), .pre_wr_idle(),
         .clk_axi(clk_axi), .rst_n(rst_n), .clk_cnn(clk_cnn), .rst_cnn_n(rst_n),
         .cnn_start_seq(start),
         .cnn_blob_base(BLOB_BASE), .cnn_bufa(BUF_A_SEL), .cnn_bufb(BUF_B),
@@ -69,6 +84,34 @@ module tb_domofon_cnn_memstall;
         .m_axi_rready(rready), .m_axi_rdata(rdata), .m_axi_rid(7'd0), .m_axi_rresp(2'd0),
         .m_axi_rlast(rlast), .m_axi_rvalid(rvalid)
     );
+
+    // ---- pre-processor write generator ----
+    // Paced like the real thing rather than as fast as it is granted: the
+    // block emits one 32-byte line per output pixel-octet, which the pixel
+    // rate spaces about 24 clk_100 cycles apart -- roughly 74 clk_axi. Held
+    // valid until ready, and every line carries its own address in its data so
+    // the check at the end is per line rather than a count.
+    localparam logic [31:0] PRE_BASE = 32'h0310_0000;
+    localparam int          PRE_LINES = 2000;
+
+    initial begin
+        pre_req_valid = 1'b0;
+        pre_req_addr  = '0;
+        pre_req_wdata = '0;
+        pre_sent      = 0;
+        pre_gap       = 74;
+        wait (pre_on);
+        for (int i = 0; i < PRE_LINES; i++) begin
+            repeat (pre_gap) @(posedge clk_axi);
+            pre_req_addr  <= PRE_BASE + 32'(i) * 32'd32;
+            pre_req_wdata <= {224'hA5, 32'(i)};
+            pre_req_valid <= 1'b1;
+            @(posedge clk_axi);
+            while (!pre_req_ready) @(posedge clk_axi);
+            pre_req_valid <= 1'b0;
+            pre_sent = i + 1;
+        end
+    end
 
     // ---- memory with latency ----
     logic [255:0] mem [logic [31:0]];
@@ -186,6 +229,9 @@ module tb_domofon_cnn_memstall;
         start = 1;
         t0 = $time;
         wait (busy === 1'b1);
+        // Only once the engine is actually running: the point is contention,
+        // and starting the generator earlier would mostly measure an idle port.
+        pre_on = $test$plusargs("PREPROC");
         // A window, not the whole inference: 60ms of simulated time takes
         // hours of wall clock, and the ratios are what this measures.
         fork
@@ -203,6 +249,32 @@ module tb_domofon_cnn_memstall;
                  cyc_reqstall, 100.0*cyc_reqstall/cyc_total);
         $display("  zapisane beaty wyniku %0d  <- przepustowosc", wr_beats);
         $display("  czas symulowany %0.2f ms, warstwa %0d", (t1-t0)/1000000.0, layer);
+
+        if (pre_on) begin
+            // Every line the generator handshaked away must be in memory, at
+            // its own address, with its own payload. A count would pass on a
+            // client that got granted but wrote to the wrong place -- which is
+            // exactly what a broken three-way mux does.
+            pre_landed = 0;
+            for (int i = 0; i < pre_sent; i++) begin
+                automatic logic [31:0] a = PRE_BASE + 32'(i) * 32'd32;
+                if (mem.exists(a >> 5) && mem[a >> 5] === {224'hA5, 32'(i)})
+                    pre_landed++;
+                else if (pre_landed == i)
+                    $display("BLAD: linia %0d preprocesora nie dotarla pod %08h", i, a);
+            end
+            $display("  preprocesor: wyslane %0d, w pamieci %0d", pre_sent, pre_landed);
+            if (pre_landed != pre_sent) begin
+                $display("TEST FAIL: %0d z %0d linii preprocesora przepadlo w trakcie pracy silnika",
+                         pre_sent - pre_landed, pre_sent);
+                $finish;
+            end
+            if (pre_sent < 100) begin
+                $display("TEST FAIL: preprocesor dostal tylko %0d grantow -- port go glodzi", pre_sent);
+                $finish;
+            end
+            $display("TEST PASS: preprocesor pisze w trakcie pracy silnika, nic nie ginie");
+        end
         $finish;
     end
 
