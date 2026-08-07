@@ -25,11 +25,19 @@
 // internals), not a discount inherited from that number: after a DSP-cascade
 // scope fix and two per-layer setup multiplies needing their own pipeline
 // stages (S_DERIVE1B/S_DERIVE1C in domofon_cnn_engine.sv), clk_cnn's real
-// achievable Fmax landed at ~213MHz (an Agilex 5 DSP block's own ~3.6ns
-// intrinsic combinational-multiply delay, roughly fixed regardless of
-// operand width, is the limit here -- going further would need pipelining
-// through the DSP's own internal registers). 190MHz gives real margin below
-// that. This needs two CDC layers beyond the existing clk_100<->clk_axi
+// achievable Fmax landed at ~213MHz. That was attributed to an Agilex 5 DSP
+// block's own ~3.6ns intrinsic combinational-multiply delay, and it is no
+// longer what limits this clock -- measured 2026-08-07, the six worst paths
+// in the clk_cnn domain are all one thing:
+//
+//   u_engine|rs_ix[5] -> u_engine|rs_iy[20..31]
+//
+// the carry-and-compare chain of the reshape address counters, which are
+// 32-bit for image coordinates that never exceed ~2048. No DSP on the path at
+// all. So adding pipeline registers inside the DSPs would buy nothing here
+// today; narrowing those counters, or computing their compare a cycle ahead,
+// is what would. 190MHz gives real margin below the measured 207.81MHz.
+// This needs two CDC layers beyond the existing clk_100<->clk_axi
 // conduit crossing:
 //   1. the engine's memory request/response port: domofon_cnn_mem_cdc.sv
 //      (built and verified in isolation earlier; not wired in until now).

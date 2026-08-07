@@ -115,6 +115,9 @@ module tb_domofon_cnn_memstall;
 
     // ---- memory with latency ----
     logic [255:0] mem [logic [31:0]];
+    longint rd_burst_blob, rd_beats_blob, rd_burst_act, rd_beats_act;
+    longint rd_burst_in, rd_beats_in;
+    longint blob_bytes;
     int LAT, WIN;
 
     // read burst state
@@ -145,6 +148,22 @@ module tb_domofon_cnn_memstall;
                 r_addr   <= araddr;
                 r_left   <= arlen + 1;
                 r_delay  <= LAT;
+                // Where the reads go. The blob is the weights, everything
+                // above BUF_A_SEL is activations -- the split decides whether
+                // parking the weights in on-chip memory is worth anything.
+                // Bucket by the real bases, not by "below BUF_A_SEL": BUF_IN
+                // and BUF_B both sit below it, so that split counted the
+                // input image as weights and reported 100% blob.
+                if ({2'b00, araddr} < blob_bytes) begin
+                    rd_burst_blob <= rd_burst_blob + 1;
+                    rd_beats_blob <= rd_beats_blob + (arlen + 1);
+                end else if ({2'b00, araddr} >= BUF_IN && {2'b00, araddr} < BUF_OUT) begin
+                    rd_burst_in <= rd_burst_in + 1;
+                    rd_beats_in <= rd_beats_in + (arlen + 1);
+                end else begin
+                    rd_burst_act <= rd_burst_act + 1;
+                    rd_beats_act <= rd_beats_act + (arlen + 1);
+                end
             end else if (r_active) begin
                 if (r_delay > 0) begin
                     r_delay <= r_delay - 1;
@@ -196,6 +215,8 @@ module tb_domofon_cnn_memstall;
         if (!$value$plusargs("LAT=%d", LAT)) LAT = 40;
         if (!$value$plusargs("WIN=%d", WIN)) WIN = 1;
         cyc_total = 0; cyc_arwait = 0; cyc_rdata = 0; cyc_reqstall = 0; wr_beats = 0;
+        rd_burst_blob = 0; rd_beats_blob = 0; rd_burst_act = 0; rd_beats_act = 0;
+        rd_burst_in = 0; rd_beats_in = 0; blob_bytes = 0;
         start = 0;
         @(posedge rst_n);
         repeat (10) @(posedge clk_axi);
@@ -214,6 +235,7 @@ module tb_domofon_cnn_memstall;
             addr++;
         end
         $fclose(fd);
+        blob_bytes = addr;
         $display("blob: %0d bajtow, opoznienie odczytu: %0d taktow AXI", addr, LAT);
 
         fd = $fopen(in_file, "rb");
@@ -248,6 +270,16 @@ module tb_domofon_cnn_memstall;
         $display("  odczyt w locie, dane jeszcze nie wrocily %0d (%0.1f%%)",
                  cyc_reqstall, 100.0*cyc_reqstall/cyc_total);
         $display("  zapisane beaty wyniku %0d  <- przepustowosc", wr_beats);
+        $display("  odczyty wag (blob)      %0d burstow, %0d beatow (%0.2f MB)",
+                 rd_burst_blob, rd_beats_blob, rd_beats_blob*32.0/1048576.0);
+        $display("  odczyty wejscia         %0d burstow, %0d beatow (%0.2f MB)",
+                 rd_burst_in, rd_beats_in, rd_beats_in*32.0/1048576.0);
+        $display("  odczyty aktywacji       %0d burstow, %0d beatow (%0.2f MB)",
+                 rd_burst_act, rd_beats_act, rd_beats_act*32.0/1048576.0);
+        if (rd_beats_blob + rd_beats_act + rd_beats_in > 0)
+            $display("  wagi to %0.1f%% beatow odczytu i %0.1f%% burstow",
+                     100.0*rd_beats_blob/(rd_beats_blob+rd_beats_act+rd_beats_in),
+                     100.0*rd_burst_blob/(rd_burst_blob+rd_burst_act+rd_burst_in));
         $display("  czas symulowany %0.2f ms, warstwa %0d", (t1-t0)/1000000.0, layer);
 
         if (pre_on) begin
