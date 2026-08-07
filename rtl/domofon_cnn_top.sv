@@ -360,8 +360,25 @@ module domofon_cnn_top (
     logic [255:0] pre_q_wdata;
     logic [31:0]  pre_q_wstrb;
 
-    wire          sel_engine = eng_owns && eng_req_valid;
-    wire          sel_pre    = !sel_engine && pre_q_valid;
+    // The PRE-PROCESSOR wins, not the engine. That is the opposite of what
+    // this arbiter did until 2026-08-08, and the hardware said so: with the
+    // engine ahead, dma_read timed out on the phone check's own frame pass
+    // (status=0x1, still busy) whenever an SFace inference overlapped it.
+    //
+    // The two clients are not symmetric. The engine is latency-TOLERANT: it
+    // has a prefetcher, it stalls and resumes, and a cycle lost is a cycle.
+    // The pixel stream is not: the pre-processor holds one line, the
+    // accelerator's ast_in_ready hangs off preproc_s_ready, and a stall long
+    // enough to fill that line backs up into a DMA descriptor that then times
+    // out and wedges the dispatcher until the bitstream is reloaded. Giving
+    // the tolerant client priority over the intolerant one was a priority
+    // inversion.
+    //
+    // It costs the engine almost nothing. The pre-processor emits 32 bytes
+    // about every 240ns of clk_100 -- roughly 74 clk_axi cycles -- so it wants
+    // well under a tenth of the port even at its peak.
+    wire          sel_pre    = pre_q_valid;
+    wire          sel_engine = !sel_pre && eng_owns && eng_req_valid;
     wire          pre_q_free = !pre_q_valid || (sel_pre && port_ready);
 
     always_ff @(posedge clk_axi or negedge rst_n) begin
