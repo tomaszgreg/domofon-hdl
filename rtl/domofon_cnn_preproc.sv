@@ -103,18 +103,20 @@ module domofon_cnn_preproc #(
     lut_bu = 32'(HALF + CUB * longint'(b - 128));
   endfunction
 
-  logic signed [31:0] tab_y  [0:255];
-  logic signed [31:0] tab_rv [0:255];
-  logic signed [31:0] tab_gv [0:255];
-  logic signed [31:0] tab_gu [0:255];
-  logic signed [31:0] tab_bu [0:255];
+  // Tables as ROM with a registered read, and paired by what indexes them:
+  // both V terms in one word, both U terms in another. Read combinationally
+  // they are not memory at all -- Quartus turns 40960 bits of constant into
+  // multiplexers, which measured 20608 ALMs against 8336 free on the device.
+  // The register is what makes them ROM; the pipeline below is what pays for
+  // it.
+  (* ramstyle = "M20K" *) logic [31:0] rom_y [0:255];
+  (* ramstyle = "M20K" *) logic [63:0] rom_v [0:255];   // {gv, rv}
+  (* ramstyle = "M20K" *) logic [63:0] rom_u [0:255];   // {gu, bu}
   initial begin
     for (int i = 0; i < 256; i++) begin
-      tab_y[i]  = lut_y(i);
-      tab_rv[i] = lut_rv(i);
-      tab_gv[i] = lut_gv(i);
-      tab_gu[i] = lut_gu(i);
-      tab_bu[i] = lut_bu(i);
+      rom_y[i] = lut_y(i);
+      rom_v[i] = {lut_gv(i), lut_rv(i)};
+      rom_u[i] = {lut_gu(i), lut_bu(i)};
     end
   end
 
@@ -129,8 +131,14 @@ module domofon_cnn_preproc #(
   // Chroma line buffers: three rows of each plane, held as 32-bit words so a
   // beat is one write.
   // ------------------------------------------------------------------
-  logic [31:0] u_buf [0:2][0:CWords-1];
-  logic [31:0] v_buf [0:2][0:CWords-1];
+  // One dimension, addressed by concatenation. As [0:2][0:CWords-1] with a
+  // runtime row select Quartus does not infer RAM at all -- it built 46080
+  // bits of flip-flop, which is where 21126 ALMs went on a device with 8336
+  // free. Concatenation rather than crow*CWords+cidx: a multiply in an array
+  // index is the other way this repository has lost memory inference.
+  localparam int CAW = $clog2(CWords);
+  (* ramstyle = "M20K" *) logic [31:0] u_buf [0:(4*(1<<CAW))-1];
+  (* ramstyle = "M20K" *) logic [31:0] v_buf [0:(4*(1<<CAW))-1];
 
   // Column accumulators, one entry per output pixel and channel. Nine bytes
   // at most, so 12 bits.
@@ -155,7 +163,7 @@ module domofon_cnn_preproc #(
 
   logic [$clog2(Groups)-1:0] grp;
   logic [1:0]                crow;
-  logic [$clog2(CWords)-1:0] cword;
+  logic [CAW-1:0]            cword;
   logic [2:0]                yrow;
   logic [$clog2(InW)-1:0]    xpix;
   logic [1:0]                xphase;
@@ -164,7 +172,9 @@ module domofon_cnn_preproc #(
   logic [$clog2(OutH)-1:0]   orow;
   logic [$clog2(OutW)-1:0]   owords;
   logic [11:0]               tb, tg, tr;
-  wire  [31:0]               uw, vw;
+  logic signed [7:0]         q_b, q_g, q_r;   // P3: wyjscia tablicy kwantyzacji
+  logic                      p3_emit;
+  logic [31:0]               uw, vw;
 
   wire out_stall = m_valid && !m_ready;
   // Chroma row for a luma row is yrow>>1, not yrow%3: 4:2:0 puts two luma
@@ -173,60 +183,85 @@ module domofon_cnn_preproc #(
   // to share the range, which is exactly why mixing them up survived a first
   // reading.
   wire [1:0] crow_sel = 2'(yrow[2:1]);
-  wire [$clog2(CWords)-1:0] cidx = xpix[$clog2(InW)-1:3];
+  wire [CAW-1:0] cidx  = CAW'(xpix[$clog2(InW)-1:3]);
 
 
   // ------------------------------------------------------------------
-  // Per-pixel colour, combinational. Declared before the sequential block
-  // that uses them: a standards-strict front end turns each
-  // use-before-declaration into an implicit 1-bit net and then rejects the
-  // part-select, which is the same trap domofon_cnn_top documents.
+  // Three pipeline stages, forced by the registered memory reads and not by
+  // the arithmetic. P0 issues the chroma-word and rom_y reads from the pixel
+  // index; P1 has the chroma word, picks the sample and issues the rom_u and
+  // rom_v reads with it; P2 has every table output and does the adds.
+  // Control travels alongside so the accumulate sees the pixel its data came
+  // from.
   // ------------------------------------------------------------------
-  wire [7:0] ypix = s_data[8*ybyte +: 8];
-  wire [7:0] usam = uw[8*xpix[2:1] +: 8];
-  wire [7:0] vsam = vw[8*xpix[2:1] +: 8];
-
-  wire signed [31:0] y00 = tab_y[ypix];
-  wire [7:0] cb_sat = sat8(y00 + tab_bu[usam]);
-  wire [7:0] cg_sat = sat8(y00 + tab_gv[vsam] + tab_gu[usam]);
-  wire [7:0] cr_sat = sat8(y00 + tab_rv[vsam]);
-
-  // Horizontal triple: xpix/3 is constant across three consecutive pixels, so
-  // they sum in registers and only the carry into the next output column
-  // touches the accumulator array. One read-modify-write per three clocks,
-  // and no read-during-write case at all.
-  wire [11:0] tb_next = (xphase == 2'd0) ? 12'(cb_sat) : tb + 12'(cb_sat);
-  wire [11:0] tg_next = (xphase == 2'd0) ? 12'(cg_sat) : tg + 12'(cg_sat);
-  wire [11:0] tr_next = (xphase == 2'd0) ? 12'(cr_sat) : tr + 12'(cr_sat);
-
   wire        y_last_byte = (ybyte == 2'd3);
   wire        take_pixel  = (state == ST_Y) && s_valid && !out_stall;
-  wire [1:0]  ytrip       = 2'(yrow % 3);      // 0..2 within the vertical triple
-  wire        closing     = take_pixel && (xphase == 2'd2);
-  wire        emitting    = closing && (ytrip == 2'd2);
+  wire [1:0]  ytrip       = 2'(yrow % 3);
 
-  // The stream is only released for a luma beat on its fourth pixel, and
-  // never while an emitted word is still waiting on the consumer.
+  wire [7:0] ypix = s_data[8*ybyte +: 8];
+
+  logic        p1_v, p2_v;
+  logic [1:0]  p1_xphase, p2_xphase;
+  logic [1:0]  p1_ytrip,  p2_ytrip;
+  logic [$clog2(OutW)-1:0] p1_ocol, p2_ocol;
+  logic [2:0]  p1_xlow;                 // xpix[2:1] carried for the sample pick
+  logic signed [31:0] p1_y00, p2_y00;
+  logic [63:0] p2_u, p2_v_;
+
+  wire [7:0] p1_usam = uw[8*p1_xlow[2:1] +: 8];
+  wire [7:0] p1_vsam = vw[8*p1_xlow[2:1] +: 8];
+
+  always_ff @(posedge clk) begin
+    // P0 -> P1
+    uw       <= u_buf[{crow_sel, cidx}];
+    vw       <= v_buf[{crow_sel, cidx}];
+    p1_y00   <= rom_y[ypix];
+    p1_xlow  <= 3'(xpix[2:0]);
+    p1_v     <= take_pixel;
+    p1_xphase <= xphase;
+    p1_ytrip  <= ytrip;
+    p1_ocol   <= ocol;
+    // P1 -> P2
+    p2_u     <= rom_u[p1_usam];
+    p2_v_    <= rom_v[p1_vsam];
+    p2_y00   <= p1_y00;
+    p2_v     <= p1_v;
+    p2_xphase <= p1_xphase;
+    p2_ytrip  <= p1_ytrip;
+    p2_ocol   <= p1_ocol;
+  end
+
+  wire [7:0] cb_sat = sat8(p2_y00 + $signed(p2_u[31:0]));
+  wire [7:0] cg_sat = sat8(p2_y00 + $signed(p2_v_[63:32]) + $signed(p2_u[63:32]));
+  wire [7:0] cr_sat = sat8(p2_y00 + $signed(p2_v_[31:0]));
+
+  wire [11:0] tb_next = (p2_xphase == 2'd0) ? 12'(cb_sat) : tb + 12'(cb_sat);
+  wire [11:0] tg_next = (p2_xphase == 2'd0) ? 12'(cg_sat) : tg + 12'(cg_sat);
+  wire [11:0] tr_next = (p2_xphase == 2'd0) ? 12'(cr_sat) : tr + 12'(cr_sat);
+
+  wire        closing     = p2_v && (p2_xphase == 2'd2);
+  wire        emitting    = closing && (p2_ytrip == 2'd2);
+
   assign s_ready = cfg_enable && !out_stall &&
                    ((state == ST_U) || (state == ST_V) ||
                     ((state == ST_Y) && y_last_byte));
 
-  assign busy = (state != ST_IDLE);
+  assign busy = (state != ST_IDLE) || p1_v || p2_v || p3_emit;
 
   // ------------------------------------------------------------------
   // Accumulator access. The address is known three clocks ahead, so the read
   // is issued when the triple opens and consumed when it closes.
   // ------------------------------------------------------------------
   always_ff @(posedge clk) begin
-    if (take_pixel && (xphase == 2'd0)) begin
-      acc_rd_b <= acc_b[ocol];
-      acc_rd_g <= acc_g[ocol];
-      acc_rd_r <= acc_r[ocol];
+    if (p2_v && (p2_xphase == 2'd0)) begin
+      acc_rd_b <= acc_b[p2_ocol];
+      acc_rd_g <= acc_g[p2_ocol];
+      acc_rd_r <= acc_r[p2_ocol];
     end
-    if (closing && (ytrip != 2'd2)) begin
-      acc_b[ocol] <= (ytrip == 2'd0) ? tb_next : acc_rd_b + tb_next;
-      acc_g[ocol] <= (ytrip == 2'd0) ? tg_next : acc_rd_g + tg_next;
-      acc_r[ocol] <= (ytrip == 2'd0) ? tr_next : acc_rd_r + tr_next;
+    if (closing && (p2_ytrip != 2'd2)) begin
+      acc_b[p2_ocol] <= (p2_ytrip == 2'd0) ? tb_next : acc_rd_b + tb_next;
+      acc_g[p2_ocol] <= (p2_ytrip == 2'd0) ? tg_next : acc_rd_g + tg_next;
+      acc_r[p2_ocol] <= (p2_ytrip == 2'd0) ? tr_next : acc_rd_r + tr_next;
     end
   end
 
@@ -235,47 +270,43 @@ module domofon_cnn_preproc #(
   wire [11:0] sum_g = acc_rd_g + tg_next;
   wire [11:0] sum_r = acc_rd_r + tr_next;
 
+  // P3: the quantisation table read, unconditional and registered. Buried in
+  // the nested if that produced m_data it is not inferred as memory at all --
+  // 2296x8 became 18368 flip-flops and three wide read muxes, which is where
+  // 16034 ALMs went. Three reads means three copies of the table, which is
+  // 6 M20K and cheaper than the logic by any measure.
+  always_ff @(posedge clk) begin
+    q_b     <= sum_lut[sum_b];
+    q_g     <= sum_lut[sum_g];
+    q_r     <= sum_lut[sum_r];
+    p3_emit <= emitting;
+  end
+
   // ------------------------------------------------------------------
   // Chroma fetch. x rises monotonically and 4:2:0 puts two luma pixels on one
   // chroma sample, so a 32-bit word covers eight pixels and is refetched when
   // xpix crosses a multiple of eight. Issued a clock early, which the pixel
   // rate leaves room for.
   // ------------------------------------------------------------------
-  // Read combinationally rather than a clock ahead. The buffers are three
-  // rows of 32-bit words -- small enough to sit in MLAB -- and a registered
-  // fetch indexed by the current pixel hands the first pixel of every
-  // eight-pixel run the previous run's word.
-  assign uw = u_buf[crow_sel][cidx];
-  assign vw = v_buf[crow_sel][cidx];
-
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
       state <= ST_IDLE;
       grp <= '0; crow <= '0; cword <= '0;
       yrow <= '0; xpix <= '0; xphase <= '0; ybyte <= '0;
-      ocol <= '0; orow <= '0; owords <= '0;
-      tb <= '0; tg <= '0; tr <= '0;
-      m_valid <= 1'b0; m_sop <= 1'b0; m_eop <= 1'b0; m_data <= '0;
+      ocol <= '0; orow <= '0;
     end else begin
-      if (m_valid && m_ready) begin
-        m_valid <= 1'b0;
-        m_sop   <= 1'b0;
-        m_eop   <= 1'b0;
-      end
-
       if (frame_start) begin
         state <= cfg_enable ? ST_U : ST_IDLE;
         grp <= '0; crow <= '0; cword <= '0;
         yrow <= '0; xpix <= '0; xphase <= '0; ybyte <= '0;
-        ocol <= '0; orow <= '0; owords <= '0;
-        tb <= '0; tg <= '0; tr <= '0;
+        ocol <= '0; orow <= '0;
       end else begin
         unique case (state)
           ST_IDLE: ;
 
           ST_U, ST_V: if (s_valid && s_ready) begin
-            if (state == ST_U) u_buf[crow][cword] <= s_data;
-            else               v_buf[crow][cword] <= s_data;
+            if (state == ST_U) u_buf[{crow, cword}] <= s_data;
+            else               v_buf[{crow, cword}] <= s_data;
             if (cword == CWordsM1) begin
               cword <= '0;
               if (crow == 2'd2) begin
@@ -287,18 +318,8 @@ module domofon_cnn_preproc #(
 
           ST_Y: if (take_pixel) begin
             ybyte  <= ybyte + 2'd1;
-            tb <= tb_next; tg <= tg_next; tr <= tr_next;
-
-            if (emitting) begin
               // {8'h0, R, G, B}: the 4-bytes-per-pixel compact form, byte 3
               // unused, which is what the engine's im2col expander reads.
-              m_data  <= {8'h00, sum_lut[sum_r], sum_lut[sum_g], sum_lut[sum_b]};
-              m_valid <= 1'b1;
-              m_sop   <= (owords == '0);
-              m_eop   <= (owords == OutWordsM1);
-              owords  <= (owords == OutWordsM1) ? '0 : owords + 1'b1;
-            end
-
             if (xphase == 2'd2) begin xphase <= 2'd0; ocol <= ocol + 1'b1; end
             else                      xphase <= xphase + 2'd1;
 
@@ -315,6 +336,46 @@ module domofon_cnn_preproc #(
 
           default: state <= ST_IDLE;
         endcase
+      end
+    end
+  end
+
+
+  // ------------------------------------------------------------------
+  // Data path, at P2. The state machine above runs at P0; these are the same
+  // pixels three clocks later, which is why the control it needs travels down
+  // the pipeline rather than being read live.
+  //
+  // Every pixel adds into the triple. Every third closes an output column,
+  // and on the last row of the vertical triple that column is emitted instead
+  // of stored -- nine bytes summed, straight through the host-written table
+  // to the detector's int8.
+  // ------------------------------------------------------------------
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      tb <= '0; tg <= '0; tr <= '0; owords <= '0;
+      m_valid <= 1'b0; m_sop <= 1'b0; m_eop <= 1'b0; m_data <= '0;
+    end else begin
+      if (m_valid && m_ready) begin
+        m_valid <= 1'b0;
+        m_sop   <= 1'b0;
+        m_eop   <= 1'b0;
+      end
+      if (frame_start) begin
+        tb <= '0; tg <= '0; tr <= '0; owords <= '0;
+      end else begin
+        if (p2_v) begin
+          tb <= tb_next; tg <= tg_next; tr <= tr_next;
+        end
+        if (p3_emit) begin
+          // {8'h0, R, G, B}: the compact 4-bytes-per-pixel form the engine's
+          // im2col expander reads, byte 3 unused.
+          m_data  <= {8'h00, q_r, q_g, q_b};
+          m_valid <= 1'b1;
+          m_sop   <= (owords == '0);
+          m_eop   <= (owords == OutWordsM1);
+          owords  <= (owords == OutWordsM1) ? '0 : owords + 1'b1;
+        end
       end
     end
   end
