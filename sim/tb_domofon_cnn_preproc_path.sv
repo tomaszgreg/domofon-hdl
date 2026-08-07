@@ -90,7 +90,9 @@ module tb_domofon_cnn_preproc_path;
     idx = 0;
     @(posedge clk_pix); frame_start <= 1'b1; @(posedge clk_pix); frame_start <= 1'b0;
     while (idx < InBytes) begin
-      s_data  <= {in_mem[idx+3], in_mem[idx+2], in_mem[idx+1], in_mem[idx]};
+      // First byte of the stream into the MOST significant lane, which is what
+      // dma_read presents: Avalon-ST puts its first symbol in the high bits.
+      s_data  <= {in_mem[idx], in_mem[idx+1], in_mem[idx+2], in_mem[idx+3]};
       s_valid <= 1'b1;
       @(posedge clk_pix);
       if (s_ready) idx += 4;

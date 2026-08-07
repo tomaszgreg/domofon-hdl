@@ -204,7 +204,13 @@ module domofon_cnn_preproc #(
   wire        take_pixel  = (state == ST_Y) && s_valid && !out_stall;
   wire [1:0]  ytrip       = 2'(yrow % 3);
 
-  wire [7:0] ypix = s_data[8*ybyte +: 8];
+  // Byte order comes from the stream, not from convenience. Avalon-ST carries
+  // its first symbol in the high-order bits, so the first pixel of a beat sits
+  // in [31:24] -- domofon_edge_accel_mm's unpacker does the same, and its
+  // comment records that getting this backwards produced ~30% spurious edges
+  // and that a testbench packing the beat the way it unpacks it checks one
+  // assumption against itself. This bench now packs the way the DMA does.
+  wire [7:0] ypix = s_data[8*(3 - ybyte) +: 8];
 
   logic        p1_v, p2_v;
   logic [1:0]  p1_xphase, p2_xphase;
@@ -214,8 +220,9 @@ module domofon_cnn_preproc #(
   logic signed [31:0] p1_y00, p2_y00;
   logic [63:0] p2_u, p2_v_;
 
-  wire [7:0] p1_usam = uw[8*p1_xlow[2:1] +: 8];
-  wire [7:0] p1_vsam = vw[8*p1_xlow[2:1] +: 8];
+  // Same order for chroma: beat k holds samples 4k..4k+3 with 4k in [31:24].
+  wire [7:0] p1_usam = uw[8*(3 - p1_xlow[2:1]) +: 8];
+  wire [7:0] p1_vsam = vw[8*(3 - p1_xlow[2:1]) +: 8];
 
   always_ff @(posedge clk) begin
     // P0 -> P1
