@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <deploy
- date="2026.08.07.17:09:46"
+ date="2026.08.07.20:56:09"
  outputDirectory="/home/togr/domofon/hdl/ip/domofon_lpddr4b_subsys/src/EMIF_Qsys_clock_bridge_0/">
  <perimeter>
   <parameter

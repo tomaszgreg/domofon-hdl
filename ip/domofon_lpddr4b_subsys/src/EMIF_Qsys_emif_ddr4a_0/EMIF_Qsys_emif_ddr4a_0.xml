@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <deploy
- date="2026.08.07.17:11:23"
+ date="2026.08.07.20:57:10"
  outputDirectory="/home/togr/domofon/hdl/ip/domofon_lpddr4b_subsys/src/EMIF_Qsys_emif_ddr4a_0/">
  <perimeter>
   <parameter
@@ -11302,11 +11302,11 @@
    <message level="Debug" culprit="EMIF_Qsys_emif_ddr4a_0">HMC_DEBUG: GET_GLOBAL: Retrieving value of lpddr4_cs_odt_en: Parameter value 1</message>
    <message level="Debug" culprit="EMIF_Qsys_emif_ddr4a_0">HMC_DEBUG: GET_GLOBAL: Retrieving value of lpddr4_ca_odt_dis: Parameter value 0</message>
    <message level="Debug" culprit="EMIF_Qsys_emif_ddr4a_0">HMC_DEBUG: HMC=1 (0: Wide/1: Slim) is_used=0</message>
-   <message level="Debug" culprit="EMIF_Qsys_emif_ddr4a_0">quartus_synth fileset time: 3.20 s</message>
+   <message level="Debug" culprit="EMIF_Qsys_emif_ddr4a_0">quartus_synth fileset time: 2.42 s</message>
    <message level="Info" culprit="cal_0">"Generating: cal_0"</message>
    <message level="Info" culprit="EMIF_Qsys_emif_ddr4a_0">"Generating: EMIF_Qsys_emif_ddr4a_0_emif_io96b_lpddr4_emif_io96b_cal_420_ym42tby"</message>
    <message level="Info" culprit="EMIF_Qsys_emif_ddr4a_0">"Generating: EMIF_Qsys_emif_ddr4a_0_emif_io96b_cal_232_l4guqcq"</message>
-   <message level="Debug" culprit="cal_0">quartus_synth fileset time: 1.10 s</message>
+   <message level="Debug" culprit="cal_0">quartus_synth fileset time: 698.06 ms</message>
    <message level="Info" culprit="jamb">"Generating: jamb"</message>
    <message level="Info" culprit="EMIF_Qsys_emif_ddr4a_0">"Generating: EMIF_Qsys_emif_ddr4a_0_emif_io96b_cal_alt_mem_if_jtag_master_232_ch65psa"</message>
    <message level="Info" culprit="EMIF_Qsys_emif_ddr4a_0">"Generating: EMIF_Qsys_emif_ddr4a_0_alt_mem_if_jtag_master_191_2xbfrbi"</message>
@@ -22741,11 +22741,11 @@
    <message level="Debug" culprit="EMIF_Qsys_emif_ddr4a_0">HMC_DEBUG: GET_GLOBAL: Retrieving value of lpddr4_cs_odt_en: Parameter value 1</message>
    <message level="Debug" culprit="EMIF_Qsys_emif_ddr4a_0">HMC_DEBUG: GET_GLOBAL: Retrieving value of lpddr4_ca_odt_dis: Parameter value 0</message>
    <message level="Debug" culprit="EMIF_Qsys_emif_ddr4a_0">HMC_DEBUG: HMC=1 (0: Wide/1: Slim) is_used=0</message>
-   <message level="Debug" culprit="EMIF_Qsys_emif_ddr4a_0">quartus_synth fileset time: 3.20 s</message>
+   <message level="Debug" culprit="EMIF_Qsys_emif_ddr4a_0">quartus_synth fileset time: 2.42 s</message>
    <message level="Info" culprit="cal_0">"Generating: cal_0"</message>
    <message level="Info" culprit="EMIF_Qsys_emif_ddr4a_0">"Generating: EMIF_Qsys_emif_ddr4a_0_emif_io96b_lpddr4_emif_io96b_cal_420_ym42tby"</message>
    <message level="Info" culprit="EMIF_Qsys_emif_ddr4a_0">"Generating: EMIF_Qsys_emif_ddr4a_0_emif_io96b_cal_232_l4guqcq"</message>
-   <message level="Debug" culprit="cal_0">quartus_synth fileset time: 1.10 s</message>
+   <message level="Debug" culprit="cal_0">quartus_synth fileset time: 698.06 ms</message>
    <message level="Info" culprit="jamb">"Generating: jamb"</message>
    <message level="Info" culprit="EMIF_Qsys_emif_ddr4a_0">"Generating: EMIF_Qsys_emif_ddr4a_0_emif_io96b_cal_alt_mem_if_jtag_master_232_ch65psa"</message>
    <message level="Info" culprit="EMIF_Qsys_emif_ddr4a_0">"Generating: EMIF_Qsys_emif_ddr4a_0_alt_mem_if_jtag_master_191_2xbfrbi"</message>
@@ -22829,7 +22829,7 @@
   <messages>
    <message level="Info" culprit="EMIF_Qsys_emif_ddr4a_0">"Generating: EMIF_Qsys_emif_ddr4a_0_emif_io96b_lpddr4_emif_io96b_cal_420_ym42tby"</message>
    <message level="Info" culprit="EMIF_Qsys_emif_ddr4a_0">"Generating: EMIF_Qsys_emif_ddr4a_0_emif_io96b_cal_232_l4guqcq"</message>
-   <message level="Debug" culprit="cal_0">quartus_synth fileset time: 1.10 s</message>
+   <message level="Debug" culprit="cal_0">quartus_synth fileset time: 698.06 ms</message>
    <message level="Info" culprit="jamb">"Generating: jamb"</message>
    <message level="Info" culprit="EMIF_Qsys_emif_ddr4a_0">"Generating: EMIF_Qsys_emif_ddr4a_0_emif_io96b_cal_alt_mem_if_jtag_master_232_ch65psa"</message>
    <message level="Info" culprit="EMIF_Qsys_emif_ddr4a_0">"Generating: EMIF_Qsys_emif_ddr4a_0_alt_mem_if_jtag_master_191_2xbfrbi"</message>
@@ -23477,7 +23477,7 @@
      as="cal_0" />
   <messages>
    <message level="Info" culprit="EMIF_Qsys_emif_ddr4a_0">"Generating: EMIF_Qsys_emif_ddr4a_0_emif_io96b_cal_232_l4guqcq"</message>
-   <message level="Debug" culprit="cal_0">quartus_synth fileset time: 1.10 s</message>
+   <message level="Debug" culprit="cal_0">quartus_synth fileset time: 698.06 ms</message>
    <message level="Info" culprit="jamb">"Generating: jamb"</message>
    <message level="Info" culprit="EMIF_Qsys_emif_ddr4a_0">"Generating: EMIF_Qsys_emif_ddr4a_0_emif_io96b_cal_alt_mem_if_jtag_master_232_ch65psa"</message>
    <message level="Info" culprit="EMIF_Qsys_emif_ddr4a_0">"Generating: EMIF_Qsys_emif_ddr4a_0_alt_mem_if_jtag_master_191_2xbfrbi"</message>

@@ -410,12 +410,21 @@ module domofon_cnn_top (
     wire         req_hint   = sel_engine ? eng_req_seq_hint : 1'b0;
 
     assign pre_req_ready = pre_q_free;
+
+    // What the adapter compares against its prefetch head. The pre-processor
+    // is write-only, so it has no business in this mux -- and this mux feeds a
+    // 32-bit equality that gates req_ready and updates pf_addr in the same
+    // cycle, which is the 310MHz clock's critical path. Keeping it two-way is
+    // worth more than it looks: putting the third client in it cost 426
+    // violated endpoints.
+    wire [31:0]  req_raddr = sel_engine ? eng_req_addr : ld_req_addr;
     assign pre_wr_idle   = port_wr_idle;
 
     domofon_cnn_axi u_axi (
         .clk(clk_axi), .rst_n(rst_n),
         .req_valid(req_valid), .req_ready(port_ready), .req_write(req_write),
-        .req_addr(req_addr), .req_wdata(req_wdata), .req_wstrb(req_wstrb),
+        .req_addr(req_addr), .req_raddr(req_raddr),
+        .req_wdata(req_wdata), .req_wstrb(req_wstrb),
         .req_seq_hint(req_hint),
         .resp_valid(port_resp_valid), .resp_data(port_resp_data),
         .wr_idle(port_wr_idle),

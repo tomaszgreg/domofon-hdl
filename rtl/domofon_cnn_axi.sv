@@ -26,6 +26,16 @@ module domofon_cnn_axi #(
     output logic         req_ready,
     input  wire          req_write,
     input  wire  [31:0]  req_addr,
+    // The address of whichever client could be READING. Every use of it below
+    // sits under !req_write, so it only has to equal req_addr on read cycles
+    // -- and that lets the caller keep write-only clients out of the mux that
+    // feeds the prefetch comparator.
+    //
+    // That comparator is this design's critical path on the 310MHz clock: a
+    // 32-bit equality whose result gates req_ready and updates pf_addr in the
+    // same cycle. Widening its input mux from two clients to three moved 426
+    // endpoints into violation. Tie this to req_addr for the old behaviour.
+    input  wire  [31:0]  req_raddr,
     input  wire  [255:0] req_wdata,
     input  wire  [31:0]  req_wstrb,
     input  wire          req_seq_hint,
@@ -111,7 +121,7 @@ module domofon_cnn_axi #(
     logic         single_pending;  // non-seq single read awaiting data
     logic         first_pending;   // first beat of a fresh burst owed to engine
     wire          pf_nonempty = (pf_wr != pf_rd);
-    wire          rd_hit = pf_nonempty && (req_addr == pf_addr);
+    wire          rd_hit = pf_nonempty && (req_raddr == pf_addr);
 
     // a read is accepted only when it can be served: an immediate FIFO hit,
     // or the channel is free to issue a fresh transfer for it
@@ -190,12 +200,12 @@ module domofon_cnn_axi #(
                     pf_wr <= '0;
                     pf_rd <= '0;
                     m_axi_arvalid <= 1'b1;
-                    m_axi_araddr  <= req_addr[29:0];
+                    m_axi_araddr  <= req_raddr[29:0];
                     ar_busy <= 1'b1;
                     if (req_seq_hint) begin
                         m_axi_arlen   <= 8'(PF_LEN - 1);
                         first_pending <= 1'b1;
-                        pf_addr <= req_addr + 32'd32;
+                        pf_addr <= req_raddr + 32'd32;
                     end else begin
                         m_axi_arlen    <= 8'd0;
                         single_pending <= 1'b1;

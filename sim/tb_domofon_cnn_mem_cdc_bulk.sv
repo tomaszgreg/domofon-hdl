@@ -121,7 +121,7 @@ module tb_domofon_cnn_mem_cdc_bulk;
     domofon_cnn_axi dut_axi (
         .clk(clk_axi), .rst_n(rst_axi_n),
         .req_valid(axi_req_valid), .req_ready(axi_req_ready),
-        .req_write(axi_req_write), .req_addr(axi_req_addr),
+        .req_write(axi_req_write), .req_addr(axi_req_addr), .req_raddr(axi_req_addr),
         .req_wdata(axi_req_wdata), .req_wstrb(axi_req_wstrb),
         .req_seq_hint(axi_req_seq_hint),
         .resp_valid(axi_resp_valid), .resp_data(axi_resp_data),
