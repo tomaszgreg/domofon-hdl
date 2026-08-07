@@ -35,6 +35,11 @@ module tb_domofon_cnn_loader_store;
   logic         bvalid, bready;
 
   domofon_cnn_top dut (
+        // Pre-processor client tied off: with pre_req_valid low every mux in
+        // the three-way arbiter reduces to what it was, which is what these
+        // benches are checking.
+        .pre_req_valid(1'b0), .pre_req_ready(), .pre_req_addr(32'h0),
+        .pre_req_wdata(256'h0), .pre_req_wstrb(32'h0),
     .clk_axi(clk_axi), .rst_n(rst_n), .clk_cnn(clk_cnn), .rst_cnn_n(rst_n),
     .cnn_start_seq(1'b0),
     .cnn_blob_base(32'd0), .cnn_bufa(32'd0), .cnn_bufb(32'd0),

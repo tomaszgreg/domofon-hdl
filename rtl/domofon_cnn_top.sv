@@ -41,6 +41,14 @@
 `default_nettype none
 
 module domofon_cnn_top (
+    // Pre-processor client on the memory port (clk_axi domain), driven by
+    // domofon_cnn_preproc_writer. Write-only; it never reads.
+    input  wire          pre_req_valid,
+    output wire          pre_req_ready,
+    input  wire  [31:0]  pre_req_addr,
+    input  wire  [255:0] pre_req_wdata,
+    input  wire  [31:0]  pre_req_wstrb,
+
     input  wire         clk_axi,          // LPDDR4B s0_axi4 clock
     input  wire         rst_n,            // cal_ready-derived, axi domain
 
@@ -278,8 +286,23 @@ module domofon_cnn_top (
     logic [255:0] port_resp_data;
     logic         port_wr_idle;
 
-    // shared adapter port: engine owns it while busy, loader otherwise
+    // Shared adapter port, three clients now. The engine owns it whenever it
+    // is busy; the pre-processor takes it ahead of the loader otherwise.
+    //
+    // The two never actually contend. The pre-processor produces the
+    // detector's INPUT, so it writes while the frame streams in and is
+    // finished before the engine is started; the loader carries blob uploads
+    // and head reads, which happen at startup and after the engine is done.
+    // The order is stated anyway because "they cannot collide" is a claim
+    // about the host's sequencing, not about this module.
+    //
+    // Note for anyone adding a fourth client: mem_wr_idle below is the
+    // ADAPTER's, not any one client's, and the engine uses it as a
+    // read-after-write barrier between layers. A client writing while the
+    // engine runs would hold that barrier shut. This one does not, by
+    // construction.
     wire          sel_engine = eng_busy;
+    wire          sel_pre    = !eng_busy && pre_req_valid;
 
     domofon_cnn_mem_cdc u_mem_cdc (
         .clk_cnn(clk_cnn), .rst_cnn_n(rst_cnn_n_sync),
@@ -305,12 +328,19 @@ module domofon_cnn_top (
     // ------------------------------------------------------------------
 
     // shared adapter port: engine owns it while busy, loader otherwise
-    wire         req_valid  = sel_engine ? eng_req_valid : ld_req_valid;
-    wire         req_write  = sel_engine ? eng_req_write : ld_req_write;
-    wire [31:0]  req_addr   = sel_engine ? eng_req_addr  : ld_req_addr;
-    wire [255:0] req_wdata  = sel_engine ? eng_req_wdata : ld_req_wdata;
-    wire [31:0]  req_wstrb  = sel_engine ? eng_req_wstrb : ld_req_wstrb;
+    wire         req_valid  = sel_engine ? eng_req_valid :
+                              sel_pre    ? pre_req_valid : ld_req_valid;
+    wire         req_write  = sel_engine ? eng_req_write :
+                              sel_pre    ? 1'b1          : ld_req_write;
+    wire [31:0]  req_addr   = sel_engine ? eng_req_addr  :
+                              sel_pre    ? pre_req_addr  : ld_req_addr;
+    wire [255:0] req_wdata  = sel_engine ? eng_req_wdata :
+                              sel_pre    ? pre_req_wdata : ld_req_wdata;
+    wire [31:0]  req_wstrb  = sel_engine ? eng_req_wstrb :
+                              sel_pre    ? pre_req_wstrb : ld_req_wstrb;
     wire         req_hint   = sel_engine ? eng_req_seq_hint : 1'b0;
+
+    assign pre_req_ready = sel_pre && port_ready;
 
     domofon_cnn_axi u_axi (
         .clk(clk_axi), .rst_n(rst_n),
@@ -440,7 +470,7 @@ module domofon_cnn_top (
                     end
                 end
                 L_WRITE: begin
-                    if (!sel_engine && port_ready && ld_req_valid) begin
+                    if (!sel_engine && !sel_pre && port_ready && ld_req_valid) begin
                         ld_req_valid <= 1'b0;
                         if (pend_store) begin
                             // now store the word that forced the flush
