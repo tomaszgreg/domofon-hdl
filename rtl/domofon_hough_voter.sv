@@ -87,6 +87,24 @@ module domofon_hough_voter (
   localparam int RhoBins      = 1102;   // 4px bins: rho_bin = rho_biased>>2 in [0,1101]
   localparam int BankDepth    = ThetaPerLane * RhoBins; // 9918
   localparam int BankAW       = $clog2(BankDepth);      // 14
+  // Each lane's bank is split into SubBanks arrays rather than held as one,
+  // purely to stop the inferred RAM rounding up to its address space.
+  // Quartus creates the RAM at 2**ceil(log2(depth)): one 9918-word array
+  // becomes 16384 x 16, so five lanes cost 80 M20K against 158688 useful
+  // bits per lane out of 327680 physical -- 48% of the block RAM the design
+  // is charged for is never addressed, on a device sitting at 97% M20K.
+  // Three arrays of 3306 words round to 4096 each, 12288 a lane, 60 M20K in
+  // total. Confirmed in synthesis, not assumed: the RAM summary reports the
+  // depth it actually built.
+  //
+  // The split is invisible above this module. A flat address t*RhoBins+rho
+  // and the pair (t/3, (t%3)*RhoBins+rho) enumerate in the same order, so
+  // the dump still emits bins theta-major and the host's decode is
+  // unchanged.
+  localparam int SubBanks     = 3;
+  localparam int ThetaPerSub  = ThetaPerLane / SubBanks; // 3
+  localparam int SubDepth     = ThetaPerSub * RhoBins;   // 3306
+  localparam int SubAW        = $clog2(SubDepth);        // 12
   localparam int DumpWords    = (NTheta * RhoBins) / 2; // 24795 (49590 bins, even)
 
   // Q1.14 cos/sin, 45 entries at 4-degree steps (0..176), Python-generated.
@@ -210,20 +228,43 @@ module domofon_hough_voter (
   logic signed [31:0] px_s1 [0:NLanes-1];
   logic signed [31:0] py_s1 [0:NLanes-1];
   logic [13:0]        rho_biased_s2 [0:NLanes-1];
-  logic [BankAW-1:0]  addr_s2 [0:NLanes-1];
+  logic [SubAW-1:0]   addr_s2 [0:NLanes-1];
+  logic [1:0]         sub_s2  [0:NLanes-1];
   logic [15:0]        bank_q [0:NLanes-1];
 
-  // INIT/CLEAR sweep and DUMP readout controls
-  logic [BankAW-1:0] clr_addr;
-  logic              clr_en;
+  // t_s1 split into (which sub-bank, which theta inside it). Written out as
+  // a case rather than /3 and %3: a divider here would put runtime index
+  // arithmetic straight into the address path, which is the shape this
+  // codebase has already lost timing to elsewhere.
+  logic [1:0] t_sub_s1, t_rem_s1;
+  always_comb begin
+    unique case (t_s1)
+      4'd0: begin t_sub_s1 = 2'd0; t_rem_s1 = 2'd0; end
+      4'd1: begin t_sub_s1 = 2'd0; t_rem_s1 = 2'd1; end
+      4'd2: begin t_sub_s1 = 2'd0; t_rem_s1 = 2'd2; end
+      4'd3: begin t_sub_s1 = 2'd1; t_rem_s1 = 2'd0; end
+      4'd4: begin t_sub_s1 = 2'd1; t_rem_s1 = 2'd1; end
+      4'd5: begin t_sub_s1 = 2'd1; t_rem_s1 = 2'd2; end
+      4'd6: begin t_sub_s1 = 2'd2; t_rem_s1 = 2'd0; end
+      4'd7: begin t_sub_s1 = 2'd2; t_rem_s1 = 2'd1; end
+      default: begin t_sub_s1 = 2'd2; t_rem_s1 = 2'd2; end
+    endcase
+  end
+
+  // INIT/CLEAR sweep and DUMP readout controls. Clearing now walks one
+  // sub-bank's depth and zeroes all three at once, so it is 3x shorter.
+  logic [SubAW-1:0] clr_addr;
+  logic             clr_en;
 
   typedef enum logic [1:0] { DP_ISSUE, DP_CAPTURE, DP_FINISH } dphase_t;
   dphase_t           dphase;
   logic [2:0]        dump_lane;   // 0..4
-  logic [BankAW-1:0] dump_addr;   // 0..9917 within the lane
-  logic [2:0]        dcl_lane;    // lane/address of the bin being captured/cleared
-  logic [BankAW-1:0] dcl_addr;
-  logic              dump_clear;  // pulse: zero dcl_addr in dcl_lane this cycle
+  logic [1:0]       dump_sub;    // 0..2, thetas 3s..3s+2 of the lane
+  logic [SubAW-1:0] dump_off;    // 0..3305 within the sub-bank
+  logic [2:0]       dcl_lane;    // lane/address of the bin being captured/cleared
+  logic [1:0]       dcl_sub;
+  logic [SubAW-1:0] dcl_off;
+  logic             dump_clear;  // pulse: zero (dcl_sub, dcl_off) in dcl_lane this cycle
   logic [15:0]       dump_lo;
   logic              dump_have_lo;
   logic [14:0]       dump_word_idx;
@@ -254,7 +295,8 @@ module domofon_hough_voter (
           else if (rho_b > 16'sd4407)
             rho_b = 16'sd4407;
           rho_biased_s2[gl] <= rho_b[13:0];
-          addr_s2[gl] <= BankAW'(int'(t_s1) * RhoBins + int'(rho_b[13:2]));
+          sub_s2[gl]  <= t_sub_s1;
+          addr_s2[gl] <= SubAW'(int'(t_rem_s1) * RhoBins + int'(rho_b[13:2]));
         end
       end
 
@@ -269,40 +311,62 @@ module domofon_hough_voter (
       // theta indices, never equal), and same-theta accesses of
       // consecutive pixels are >= 9 cycles apart while read->write-back
       // spans only 1 cycle.
-      logic [15:0] bank [0:BankDepth-1];
-      logic [BankAW-1:0] addr_s3;
-      logic [BankAW-1:0] raddr;
-      logic [BankAW-1:0] waddr;
-      logic [15:0]       wdata;
-      logic              wen;
+      logic [SubAW-1:0] addr_s3;
+      logic [1:0]       sub_s3;
+      logic [SubAW-1:0] raddr;
+      logic [SubAW-1:0] waddr;
+      logic [1:0]       rsub;
+      logic [1:0]       wsub;
+      logic [1:0]       rsub_q;
+      logic [15:0]      wdata;
+      logic             wen;
+      logic             clearing;
+      logic [15:0]      sub_q [0:SubBanks-1];
 
       always_ff @(posedge clk) begin
         addr_s3 <= addr_s2[gl];
+        sub_s3  <= sub_s2[gl];
+        rsub_q  <= rsub;
       end
 
-      always_comb begin
-        raddr = (state == ST_DUMP) ? dump_addr : addr_s2[gl];
+      assign clearing = (state == ST_INIT_CLEAR) || (state == ST_CLEAR);
 
-        if (state == ST_INIT_CLEAR || state == ST_CLEAR) begin
+      always_comb begin
+        raddr = (state == ST_DUMP) ? dump_off  : addr_s2[gl];
+        rsub  = (state == ST_DUMP) ? dump_sub  : sub_s2[gl];
+
+        if (clearing) begin
           wen   = clr_en;
           waddr = clr_addr;
+          wsub  = 2'd0;      // ignored: clearing writes every sub-bank
           wdata = 16'h0;
         end else if (state == ST_DUMP) begin
           wen   = dump_clear && (3'(gl) == dcl_lane);
-          waddr = dcl_addr;
+          waddr = dcl_off;
+          wsub  = dcl_sub;
           wdata = 16'h0;
         end else begin
           wen   = v_s3;
           waddr = addr_s3;
+          wsub  = sub_s3;
           wdata = (bank_q[gl] == 16'hffff) ? bank_q[gl] : bank_q[gl] + 16'd1;
         end
       end
 
-      always_ff @(posedge clk) begin
-        bank_q[gl] <= bank[raddr];
-        if (wen)
-          bank[waddr] <= wdata;
+      // All three sub-banks are read at the same offset and the right one
+      // is picked a cycle later, rather than muxing the address before the
+      // RAM. Same latency as the single bank it replaces, and it keeps the
+      // select off the address path.
+      for (genvar gs = 0; gs < SubBanks; gs++) begin : subs
+        logic [15:0] mem [0:SubDepth-1];
+        always_ff @(posedge clk) begin
+          sub_q[gs] <= mem[raddr];
+          if (wen && (clearing || (wsub == 2'(gs))))
+            mem[waddr] <= wdata;
+        end
       end
+
+      assign bank_q[gl] = sub_q[rsub_q];
     end
   endgenerate
 
@@ -338,7 +402,9 @@ module domofon_hough_voter (
   // --- Main sequential control ---
   logic [1:0] drain_cnt;
   wire out_free = !ast_hough_valid || ast_hough_ready;
-  wire dump_at_last_bin = (dump_lane == 3'(NLanes - 1)) && (dump_addr == BankAW'(BankDepth - 1));
+  wire dump_at_last_bin = (dump_lane == 3'(NLanes - 1)) &&
+                          (dump_sub == 2'(SubBanks - 1)) &&
+                          (dump_off == SubAW'(SubDepth - 1));
 
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
@@ -360,9 +426,11 @@ module domofon_hough_voter (
       drain_cnt    <= 2'h0;
       dphase       <= DP_ISSUE;
       dump_lane    <= 3'h0;
-      dump_addr    <= '0;
+      dump_sub     <= 2'h0;
+      dump_off     <= '0;
       dcl_lane     <= 3'h0;
-      dcl_addr     <= '0;
+      dcl_sub      <= 2'h0;
+      dcl_off      <= '0;
       dump_clear   <= 1'b0;
       dump_lo      <= 16'h0;
       dump_have_lo <= 1'b0;
@@ -380,7 +448,7 @@ module domofon_hough_voter (
       unique case (state)
         // ------------------------------------------------------------
         ST_INIT_CLEAR: begin
-          if (clr_addr == BankAW'(BankDepth - 1)) begin
+          if (clr_addr == SubAW'(SubDepth - 1)) begin
             clr_en <= 1'b0;
             state  <= ST_RUN;
             accepting_pixels <= 1'b1;
@@ -487,7 +555,8 @@ module domofon_hough_voter (
               state <= ST_DUMP;
               dphase <= DP_ISSUE;
               dump_lane <= 3'h0;
-              dump_addr <= '0;
+              dump_sub  <= 2'h0;
+              dump_off  <= '0;
               dump_have_lo <= 1'b0;
               dump_word_idx <= 15'h0;
             end else begin
@@ -501,7 +570,7 @@ module domofon_hough_voter (
         end
 
         // ------------------------------------------------------------
-        // Dump: two cycles per bin. DP_ISSUE presents dump_addr on the
+        // Dump: two cycles per bin. DP_ISSUE presents (dump_sub, dump_off) on the
         // read port (all lanes read it; only dump_lane's data is used);
         // DP_CAPTURE consumes bank_q, zeroes the bin, and either stores
         // the low half or presents a completed word. A capture that would
@@ -524,13 +593,14 @@ module domofon_hough_voter (
               // previous word is still waiting on the consumer.
               if (!(dump_have_lo && !out_free)) begin
                 dcl_lane <= dump_lane;
-                dcl_addr <= dump_addr;
+                dcl_sub  <= dump_sub;
+                dcl_off  <= dump_off;
                 dphase   <= DP_CAPTURE;
               end
             end
 
             DP_CAPTURE: begin
-              dump_clear <= 1'b1; // zero dcl_addr in dcl_lane next cycle... (this cycle's comb)
+              dump_clear <= 1'b1; // zero (dcl_sub, dcl_off) in dcl_lane next cycle
               if (!dump_have_lo) begin
                 dump_lo <= bank_q[dcl_lane];
                 dump_have_lo <= 1'b1;
@@ -546,11 +616,16 @@ module domofon_hough_voter (
               if (dump_at_last_bin) begin
                 dphase <= DP_FINISH;
               end else begin
-                if (dump_addr == BankAW'(BankDepth - 1)) begin
-                  dump_addr <= '0;
-                  dump_lane <= dump_lane + 3'd1;
+                if (dump_off == SubAW'(SubDepth - 1)) begin
+                  dump_off <= '0;
+                  if (dump_sub == 2'(SubBanks - 1)) begin
+                    dump_sub  <= 2'd0;
+                    dump_lane <= dump_lane + 3'd1;
+                  end else begin
+                    dump_sub <= dump_sub + 2'd1;
+                  end
                 end else begin
-                  dump_addr <= dump_addr + 1'b1;
+                  dump_off <= dump_off + 1'b1;
                 end
                 dphase <= DP_ISSUE;
               end
@@ -567,7 +642,7 @@ module domofon_hough_voter (
 
         // ------------------------------------------------------------
         ST_CLEAR: begin
-          if (clr_addr == BankAW'(BankDepth - 1)) begin
+          if (clr_addr == SubAW'(SubDepth - 1)) begin
             clr_en <= 1'b0;
             state  <= ST_RUN;
             accepting_pixels <= 1'b1;
