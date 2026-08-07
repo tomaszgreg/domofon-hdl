@@ -70,16 +70,14 @@ module domofon_edge_accel_mm #(
   // LPDDR4B clock in golden_top, where domofon_cnn_preproc_writer and its CDC
   // sit -- the same split every other axi4-side thing in this module uses,
   // because there is no clk_axi in here to cross on.
-  output logic        preproc_enable,
+  // Only what golden_top actually consumes leaves this module: the enable and
+  // the quantisation-table writes are used solely in here, so they stay
+  // internal rather than becoming conduit ports nothing drives or reads.
   output logic [31:0] preproc_base,
-  output logic        preproc_lut_we,
-  output logic [11:0] preproc_lut_addr,
-  output logic [7:0]  preproc_lut_data,
   output logic [31:0] preproc_m_data,
   output logic        preproc_m_valid,
   input  logic        preproc_m_ready,
   output logic        preproc_m_sop,
-  output logic        preproc_m_eop,
   input  logic        preproc_wr_drained,
 
   output logic        irq
@@ -379,6 +377,10 @@ module domofon_edge_accel_mm #(
   logic        preproc_lut_wr;
   logic [7:0]  preproc_lut_byte;
   wire         preproc_busy_w;
+  wire         preproc_enable;
+  wire         preproc_lut_we;
+  wire [11:0]  preproc_lut_addr;
+  wire [7:0]   preproc_lut_data;
 
   // The block is compiled for one frame geometry -- buffer depths and the
   // address split come out of it -- so a different FRAME_SIZE must stop it
@@ -485,7 +487,9 @@ module domofon_edge_accel_mm #(
       .lut_we(preproc_lut_we), .lut_addr(preproc_lut_addr), .lut_data(preproc_lut_data),
       .s_data(ast_in_data), .s_valid(ast_in_valid), .s_ready(preproc_s_ready),
       .m_data(preproc_m_data), .m_valid(preproc_m_valid), .m_ready(preproc_m_ready),
-      .m_sop(preproc_m_sop), .m_eop(preproc_m_eop),
+      // m_eop is deliberately unconsumed: the writer restarts its address on
+      // m_sop, so end-of-frame carries nothing the write path acts on.
+      .m_sop(preproc_m_sop), .m_eop(),
       .luma_beat(preproc_luma_beat),
       .busy(preproc_busy_w)
   );

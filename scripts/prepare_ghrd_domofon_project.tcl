@@ -92,7 +92,9 @@ foreach rtl_file {
   rtl/preproc_pkg.sv
   rtl/domofon_pixel_core.sv
   rtl/domofon_edge_stream_wrapper.sv
+  rtl/domofon_cnn_preproc.sv
   rtl/domofon_edge_accel_mm.sv
+  rtl/domofon_cnn_preproc_writer.sv
 } {
   domofon_set_assignment_once SYSTEMVERILOG_FILE [file join $hdl_dir $rtl_file]
 }

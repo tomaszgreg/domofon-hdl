@@ -187,6 +187,21 @@ proc add_domofon_edge_accel_component {} {
   add_instantiation_interface_port cnn_ctrl cnn_mem_rack_seq mem_rack_seq 1 STD_LOGIC Input
   add_instantiation_interface_port cnn_ctrl cnn_words_count words_count 32 STD_LOGIC_VECTOR Input
 
+  # Detector input pre-processor, riding the same conduit rather than a new
+  # one: the export chain for cnn_ctrl already exists at both levels, and
+  # adding an export name is the operation that silently steals a pre-existing
+  # one (qsys-generation pitfall #6). Only what golden_top consumes is here --
+  # the enable bit and the quantisation-table writes never leave the
+  # accelerator. The stream is 32-bit pixels on clk_100; the gather, the CDC
+  # and the memory-port client are all in domofon_cnn_preproc_writer up in
+  # golden_top, which is where clk_axi exists.
+  add_instantiation_interface_port cnn_ctrl preproc_base pre_base 32 STD_LOGIC_VECTOR Output
+  add_instantiation_interface_port cnn_ctrl preproc_m_data pre_m_data 32 STD_LOGIC_VECTOR Output
+  add_instantiation_interface_port cnn_ctrl preproc_m_valid pre_m_valid 1 STD_LOGIC Output
+  add_instantiation_interface_port cnn_ctrl preproc_m_ready pre_m_ready 1 STD_LOGIC Input
+  add_instantiation_interface_port cnn_ctrl preproc_m_sop pre_m_sop 1 STD_LOGIC Output
+  add_instantiation_interface_port cnn_ctrl preproc_wr_drained pre_wr_drained 1 STD_LOGIC Input
+
   # accel.irq is disabled at the component level (domofon_edge_accel_mm_hw.tcl)
   # since it's not exported in this MVP subsystem, so no matching port needs
   # to be declared here.

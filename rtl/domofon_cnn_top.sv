@@ -48,6 +48,11 @@ module domofon_cnn_top (
     input  wire  [31:0]  pre_req_addr,
     input  wire  [255:0] pre_req_wdata,
     input  wire  [31:0]  pre_req_wstrb,
+    // The adapter's write-idle, not this client's. Its consumer is the
+    // pre-processor's "everything I sent has landed" status bit, which the
+    // host reads before starting the engine -- at which point nothing else
+    // is writing, so the adapter's idle IS the pre-processor's.
+    output wire          pre_wr_idle,
 
     input  wire         clk_axi,          // LPDDR4B s0_axi4 clock
     input  wire         rst_n,            // cal_ready-derived, axi domain
@@ -341,6 +346,7 @@ module domofon_cnn_top (
     wire         req_hint   = sel_engine ? eng_req_seq_hint : 1'b0;
 
     assign pre_req_ready = sel_pre && port_ready;
+    assign pre_wr_idle   = port_wr_idle;
 
     domofon_cnn_axi u_axi (
         .clk(clk_axi), .rst_n(rst_n),

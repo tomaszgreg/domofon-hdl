@@ -42,7 +42,13 @@ module domofon_cnn_preproc_writer #(
     input  logic [255:0] resp_data,
     input  logic         wr_idle,
 
-    output logic         busy
+    output logic         busy,
+    // "Everything this block produced is in memory", on clk_pix. busy alone
+    // is not that claim: it drops as soon as the last line handshakes into
+    // the crossing, with the AXI write still in flight. wr_idle is the
+    // adapter's, arriving here 2FF-synchronized by the same CDC that carries
+    // the data.
+    output logic         drained
 );
 
   localparam int Lines = (OutW * OutH) / 8;   // 8 pixels of 4 bytes per line
@@ -56,6 +62,7 @@ module domofon_cnn_preproc_writer #(
   wire          c_req_ready;
   logic [31:0]  c_req_addr;
   logic [255:0] c_req_wdata;
+  wire          cdc_wr_idle;   // u_cdc below; declared here for `drained`
 
   // Backpressure is per line, not per pixel: the gather accepts seven pixels
   // freely and only stalls on the eighth, which is the one that would
@@ -90,7 +97,8 @@ module domofon_cnn_preproc_writer #(
     end
   end
 
-  assign busy = c_req_valid || (fill != 3'd0);
+  assign busy    = c_req_valid || (fill != 3'd0);
+  assign drained = !busy && cdc_wr_idle;
 
   // ---- crossing ---------------------------------------------------------
   // Write-only client: resp_valid and resp_data are unused, and seq_hint is
@@ -101,7 +109,7 @@ module domofon_cnn_preproc_writer #(
       .eng_req_write(1'b1), .eng_req_addr(c_req_addr),
       .eng_req_wdata(c_req_wdata), .eng_req_wstrb(32'hffff_ffff),
       .eng_req_seq_hint(1'b0),
-      .eng_resp_valid(), .eng_resp_data(), .eng_mem_wr_idle(),
+      .eng_resp_valid(), .eng_resp_data(), .eng_mem_wr_idle(cdc_wr_idle),
 
       .clk_axi(clk_axi), .rst_axi_n(rst_axi_n),
       .axi_req_valid(req_valid), .axi_req_ready(req_ready),
