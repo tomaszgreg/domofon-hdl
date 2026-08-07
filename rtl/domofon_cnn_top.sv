@@ -291,23 +291,37 @@ module domofon_cnn_top (
     logic [255:0] port_resp_data;
     logic         port_wr_idle;
 
-    // Shared adapter port, three clients now. The engine owns it whenever it
-    // is busy; the pre-processor takes it ahead of the loader otherwise.
+    // Shared adapter port, three clients now.
     //
-    // The two never actually contend. The pre-processor produces the
-    // detector's INPUT, so it writes while the frame streams in and is
-    // finished before the engine is started; the loader carries blob uploads
-    // and head reads, which happen at startup and after the engine is done.
-    // The order is stated anyway because "they cannot collide" is a claim
-    // about the host's sequencing, not about this module.
+    // The pre-processor DOES write while the engine runs, and an earlier
+    // version of this comment claimed it could not. It produces the input for
+    // the NEXT detection, out of the frame stream, and the host deliberately
+    // starts SFace inside that same frame pass so the inference overlaps the
+    // Sobel/Hough work. So the two are concurrent by design, not by accident.
+    //
+    // That is why the engine's ownership is per request rather than for its
+    // whole run. The pre-processor has one line of buffering: it emits 32
+    // bytes about every 240ns of clk_100 and the pixel stream stalls the
+    // moment it cannot place one. Handing the engine the port for the 54ms an
+    // SFace inference takes would stall the frame pass behind exactly the
+    // work it was arranged to overlap with. Per request, the engine still
+    // wins every cycle it asks for anything.
+    //
+    // Responses are a different question and stay with the engine for the
+    // whole run: an R beat arrives cycles after the request that asked for it,
+    // on a cycle the engine may not be asking for anything, and routing those
+    // by the current grant would drop them.
     //
     // Note for anyone adding a fourth client: mem_wr_idle below is the
     // ADAPTER's, not any one client's, and the engine uses it as a
-    // read-after-write barrier between layers. A client writing while the
-    // engine runs would hold that barrier shut. This one does not, by
-    // construction.
-    wire          sel_engine = eng_busy;
-    wire          sel_pre    = !eng_busy && pre_req_valid;
+    // read-after-write barrier at two points per inference. It needs an
+    // instant of write-idle, not a quiet period -- which the pre-processor's
+    // duty cycle leaves in every gap between its writes. A client that wrote
+    // back to back would hold that barrier shut; this one cannot, because the
+    // pixel rate it is fed at is what paces it.
+    wire          eng_owns   = eng_busy;
+    wire          sel_engine = eng_owns && eng_req_valid;
+    wire          sel_pre    = !sel_engine && pre_req_valid;
 
     domofon_cnn_mem_cdc u_mem_cdc (
         .clk_cnn(clk_cnn), .rst_cnn_n(rst_cnn_n_sync),
@@ -323,7 +337,7 @@ module domofon_cnn_top (
         .axi_req_write(eng_req_write), .axi_req_addr(eng_req_addr),
         .axi_req_wdata(eng_req_wdata), .axi_req_wstrb(eng_req_wstrb),
         .axi_req_seq_hint(eng_req_seq_hint),
-        .axi_resp_valid(sel_engine ? port_resp_valid : 1'b0),
+        .axi_resp_valid(eng_owns ? port_resp_valid : 1'b0),
         .axi_resp_data(port_resp_data),
         .axi_wr_idle(port_wr_idle)
     );
@@ -476,7 +490,10 @@ module domofon_cnn_top (
                     end
                 end
                 L_WRITE: begin
-                    if (!sel_engine && !sel_pre && port_ready && ld_req_valid) begin
+                    // eng_owns, not sel_engine: the loader must stay out for
+                    // the engine's whole run, not merely on the cycles it is
+                    // asking. Its reads share the response path.
+                    if (!eng_owns && !sel_pre && port_ready && ld_req_valid) begin
                         ld_req_valid <= 1'b0;
                         if (pend_store) begin
                             // now store the word that forced the flush
@@ -493,13 +510,18 @@ module domofon_cnn_top (
                     end
                 end
                 L_READ: begin
-                    if (!sel_engine && port_ready && ld_req_valid) begin
+                    // eng_owns for the same reason as L_WRITE, and here it is
+                    // load-bearing rather than tidy: responses are routed to
+                    // the engine's CDC for its whole run, so a loader read
+                    // issued mid-run would have its answer delivered to the
+                    // engine as well as read here.
+                    if (!eng_owns && port_ready && ld_req_valid) begin
                         ld_req_valid <= 1'b0;
                         lstate <= L_READ_WAIT;
                     end
                 end
                 L_READ_WAIT: begin
-                    if (!sel_engine && port_resp_valid) begin
+                    if (!eng_owns && port_resp_valid) begin
                         cnn_mem_rdata <= port_resp_data[{pend_lane, 5'b0} +: 32];
                         cnn_mem_rack_seq <= ~cnn_mem_rack_seq;
                         lstate <= L_IDLE;
