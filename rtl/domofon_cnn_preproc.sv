@@ -159,7 +159,13 @@ module domofon_cnn_preproc #(
   localparam int CWordsM1   = CWords - 1;
   localparam int InWM1      = InW - 1;
   localparam int GroupsM1   = Groups - 1;
-  localparam int OutWordsM1 = OutW - 1;
+  // Counted over the whole frame, not the row: m_sop and m_eop mark the
+  // frame for the writer downstream, which restarts its address on sop. Per
+  // row they would restart it 360 times and every row would land on the
+  // first eight lines -- which is what they did, and what the datapath
+  // testbench could not see because the pixels themselves were right.
+  localparam int OutWords   = OutW * OutH;
+  localparam int OutWordsM1 = OutWords - 1;
 
   logic [$clog2(Groups)-1:0] grp;
   logic [1:0]                crow;
@@ -170,7 +176,7 @@ module domofon_cnn_preproc #(
   logic [1:0]                ybyte;
   logic [$clog2(OutW)-1:0]   ocol;
   logic [$clog2(OutH)-1:0]   orow;
-  logic [$clog2(OutW)-1:0]   owords;
+  logic [$clog2(OutWords)-1:0] owords;
   logic [11:0]               tb, tg, tr;
   logic signed [7:0]         q_b, q_g, q_r;   // P3: wyjscia tablicy kwantyzacji
   logic                      p3_emit;
