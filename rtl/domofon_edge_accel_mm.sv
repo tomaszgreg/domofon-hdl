@@ -1,7 +1,16 @@
 `timescale 1ns/1ps
 
 module domofon_edge_accel_mm #(
-  parameter int MAX_WIDTH = 2048
+  parameter int MAX_WIDTH = 2048,
+  // Geometry the input pre-processor is compiled for. Buffer depths and the
+  // address split come out of it, so a FRAME_SIZE that disagrees stops the
+  // block rather than having it compute something plausible at the wrong
+  // size. Parameters rather than literals so a testbench can drive a whole
+  // frame through this module in a few thousand cycles instead of three
+  // million -- the gating between the pre-processor and the pixel core is the
+  // one seam neither block's own bench can see.
+  parameter int PREPROC_W = 1920,
+  parameter int PREPROC_H = 1080
 ) (
   input  logic        clk,
   input  logic        rst_n,
@@ -385,7 +394,7 @@ module domofon_edge_accel_mm #(
   // The block is compiled for one frame geometry -- buffer depths and the
   // address split come out of it -- so a different FRAME_SIZE must stop it
   // rather than have it compute something plausible and wrong.
-  wire preproc_geom_ok = (cfg_width == 16'd1920) && (cfg_height == 16'd1080);
+  wire preproc_geom_ok = (cfg_width == 16'(PREPROC_W)) && (cfg_height == 16'(PREPROC_H));
   assign preproc_enable   = preproc_en_r && preproc_geom_ok;
   assign preproc_base     = preproc_base_r;
   // One entry per write, auto-incrementing. Four packed into a word would
@@ -459,7 +468,52 @@ module domofon_edge_accel_mm #(
       default: gray_byte = ast_in_data[7:0];
     endcase
   end
-  wire stream_in_sop = ast_in_startofpacket && (gray_sel == 2'd0);
+  // The pre-processor's frame start is the STREAM's, not the pixel core's.
+  //
+  // frame_start_accept below is qualified by stream_in_valid, which is
+  // qualified by luma_beat -- and luma_beat is low until the pre-processor
+  // reaches ST_Y, which it only does after a frame start. Feeding it that
+  // signal is a deadlock the block can never leave: it would sit in ST_IDLE
+  // holding luma_beat low, so no beat would ever be a start, so it would stay
+  // in ST_IDLE. The first beat of an I420 frame is chroma by construction.
+  // It also cannot be qualified by ast_in_ready, for the same reason one step
+  // removed: s_ready is low in ST_IDLE, so ast_in_ready is low, so a start
+  // conditioned on it never comes either. And it cannot simply drop the
+  // qualifier -- Avalon-ST holds data and sop until ready, so a level would
+  // stay asserted across the cycle the block does accept that beat, and
+  // frame_start takes priority over the state machine's own consume. The beat
+  // would be handshaked away and never stored.
+  //
+  // So: one pulse per packet, armed at reset and re-armed at end of packet.
+  // The block leaves ST_IDLE on that pulse and takes the beat a cycle later,
+  // once s_ready has risen with the new state.
+  logic pre_start_armed;
+  wire  preproc_frame_start = pre_start_armed && ast_in_valid &&
+                              ast_in_startofpacket && control_enable && config_valid;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n)                        pre_start_armed <= 1'b1;
+    else if (!control_enable)          pre_start_armed <= 1'b1;
+    else if (preproc_frame_start)      pre_start_armed <= 1'b0;
+    else if (ast_in_valid && ast_in_ready && ast_in_endofpacket)
+                                       pre_start_armed <= 1'b1;
+  end
+
+  // The pixel core's frame start has the mirror-image problem. Its start of
+  // frame has to arrive on a beat it actually consumes, and the beat carrying
+  // startofpacket is chroma, which it never sees. So the marker is held until
+  // the frame's first luma beat rather than dropped with the beat it came on.
+  logic sop_pending;
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n)                   sop_pending <= 1'b0;
+    else if (!control_enable)     sop_pending <= 1'b0;
+    else if (preproc_frame_start) sop_pending <= 1'b1;
+    else if (stream_in_valid && stream_in_ready && (gray_sel == 2'd0))
+                                  sop_pending <= 1'b0;
+  end
+
+  wire stream_in_sop = preproc_enable
+      ? (sop_pending          && (gray_sel == 2'd0))
+      : (ast_in_startofpacket && (gray_sel == 2'd0));
 
   // With the pre-processor running the stream carries I420, and only its luma
   // beats are pixels. Disabled, luma_beat is constantly high and this is the
@@ -480,9 +534,9 @@ module domofon_edge_accel_mm #(
           : core_ready_now;
   assign frame_start_accept = stream_in_valid && stream_in_ready && stream_in_sop;
 
-  domofon_cnn_preproc #(.InW(1920), .InH(1080)) u_preproc (
+  domofon_cnn_preproc #(.InW(PREPROC_W), .InH(PREPROC_H)) u_preproc (
       .clk(clk), .rst_n(rst_n),
-      .frame_start(frame_start_accept),
+      .frame_start(preproc_frame_start),
       .cfg_enable(preproc_enable),
       .lut_we(preproc_lut_we), .lut_addr(preproc_lut_addr), .lut_data(preproc_lut_data),
       .s_data(ast_in_data), .s_valid(ast_in_valid), .s_ready(preproc_s_ready),
