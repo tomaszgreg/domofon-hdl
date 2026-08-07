@@ -65,6 +65,23 @@ module domofon_edge_accel_mm #(
   input  logic        cnn_mem_rack_seq,
   input  logic [31:0] cnn_words_count,
 
+  // Detector input pre-processor conduit. The block itself lives here because
+  // it taps the pixel stream, which is clk_100; its output crosses to the
+  // LPDDR4B clock in golden_top, where domofon_cnn_preproc_writer and its CDC
+  // sit -- the same split every other axi4-side thing in this module uses,
+  // because there is no clk_axi in here to cross on.
+  output logic        preproc_enable,
+  output logic [31:0] preproc_base,
+  output logic        preproc_lut_we,
+  output logic [11:0] preproc_lut_addr,
+  output logic [7:0]  preproc_lut_data,
+  output logic [31:0] preproc_m_data,
+  output logic        preproc_m_valid,
+  input  logic        preproc_m_ready,
+  output logic        preproc_m_sop,
+  output logic        preproc_m_eop,
+  input  logic        preproc_wr_drained,
+
   output logic        irq
 );
   assign ast_hough_empty = 2'b00;
@@ -272,6 +289,13 @@ module domofon_edge_accel_mm #(
   // MAINTENANCE RULE: these are hand-maintained constants. Set a CAP bit
   // in the SAME commit that adds the feature it describes, or the register
   // becomes a lie that is worse than having no register at all.
+  // Pre-processor, first free words past the CNN block (see
+  // docs/register_map.md). avs_address is 6 bits, so 0x35..0x38 fits.
+  localparam logic [5:0] ADDR_PREPROC_CTRL   = 6'h35;  // 0xd4
+  localparam logic [5:0] ADDR_PREPROC_BASE   = 6'h36;  // 0xd8
+  localparam logic [5:0] ADDR_PREPROC_LUT    = 6'h37;  // 0xdc
+  localparam logic [5:0] ADDR_PREPROC_STATUS = 6'h38;  // 0xe0
+
   localparam logic [5:0]  ADDR_FPGA_ID   = 6'h2d;
   localparam logic [5:0]  ADDR_FPGA_CAPS = 6'h2e;
 
@@ -295,6 +319,9 @@ module domofon_edge_accel_mm #(
   localparam int CAP_BIT_CNN_DMA_STRIDE = 6;  // ADDR_CNN_DMA_GROUP/STRIDE
   localparam int CAP_BIT_CNN_EXPAND_ANY = 7;  // im2col pre-pass reads its
                                               // geometry from the blob
+  localparam int CAP_BIT_PREPROC        = 8;  // ADDR_PREPROC_*: I420 -> BGR,
+                                              // 3:1 area reduction and int8
+                                              // quantisation in fabric
 
   localparam logic [31:0] FPGA_CAPS =
         (32'd1 << CAP_BIT_CNN_ENGINE)
@@ -304,7 +331,8 @@ module domofon_edge_accel_mm #(
       | (32'd1 << CAP_BIT_CNN_RESULT_DMA)
       | (32'd1 << CAP_BIT_CNN_UPLOAD_DMA)
       | (32'd1 << CAP_BIT_CNN_DMA_STRIDE)
-      | (32'd1 << CAP_BIT_CNN_EXPAND_ANY);
+      | (32'd1 << CAP_BIT_CNN_EXPAND_ANY)
+      | (32'd1 << CAP_BIT_PREPROC);
 
   wire cnn_dma_start = avs_write && (avs_address == ADDR_CNN_DMA_CTRL) && avs_writedata[0];
   wire rack_edge = rack_sync[2] ^ rack_sync[1];
@@ -316,6 +344,7 @@ module domofon_edge_accel_mm #(
   logic [31:0] last_pixel_cycle;
 
   logic        cfg_hough_enable;
+
   logic        cfg_hough_mode_dump; // HOUGH_CONTROL bit1: 0=hit-record stream, 1=accumulator dump
   logic [31:0] cfg_hough_max_votes;
   logic [31:0] hough_hit_count;
@@ -341,6 +370,31 @@ module domofon_edge_accel_mm #(
   // luminancji w 1/256. Gorna polowa byla dotad odrzucana, wiec zero w niej
   // odtwarza dokladnie dawne zachowanie.
   logic [31:0] cfg_edge_threshold;
+  wire preproc_luma_beat, preproc_s_ready;
+
+  // ---- detector input pre-processor -----------------------------------
+  logic        preproc_en_r;
+  logic [31:0] preproc_base_r;
+  logic [11:0] preproc_lut_ptr;
+  logic        preproc_lut_wr;
+  logic [7:0]  preproc_lut_byte;
+  wire         preproc_busy_w;
+
+  // The block is compiled for one frame geometry -- buffer depths and the
+  // address split come out of it -- so a different FRAME_SIZE must stop it
+  // rather than have it compute something plausible and wrong.
+  wire preproc_geom_ok = (cfg_width == 16'd1920) && (cfg_height == 16'd1080);
+  assign preproc_enable   = preproc_en_r && preproc_geom_ok;
+  assign preproc_base     = preproc_base_r;
+  // One entry per write, auto-incrementing. Four packed into a word would
+  // have to be spread over four clocks, which means either stalling the bus
+  // or assuming the host cannot write faster than that -- for 2296 entries
+  // once at startup, neither is worth it.
+  assign preproc_lut_we   = preproc_lut_wr;
+  assign preproc_lut_addr = preproc_lut_ptr;
+  assign preproc_lut_data = preproc_lut_byte;
+
+
 
   logic [63:0] src_addr;
   logic [63:0] edge_addr;
@@ -405,14 +459,36 @@ module domofon_edge_accel_mm #(
   end
   wire stream_in_sop = ast_in_startofpacket && (gray_sel == 2'd0);
 
-  assign stream_in_valid = ast_in_valid && control_enable && config_valid;
+  // With the pre-processor running the stream carries I420, and only its luma
+  // beats are pixels. Disabled, luma_beat is constantly high and this is the
+  // expression it has always been.
+  assign stream_in_valid = ast_in_valid && control_enable && config_valid &&
+                           preproc_luma_beat;
   // During an upload the incoming stream belongs to the burst FSM, not the
   // pixel core: same dma_read engine, same beats, different destination.
+  // Two consumers now. A beat leaves when both are done with it: the
+  // pre-processor takes chroma alone at one beat per clock, and luma is held
+  // the four clocks the pixel core needs to walk its four pixels.
+  wire core_ready_now = control_enable && config_valid && stream_in_ready &&
+                        (gray_sel == 2'd3);
   assign ast_in_ready = cnn_up_busy
       ? (cnn_up_state == UP_FETCH)
-      : (control_enable && config_valid && stream_in_ready &&
-         (gray_sel == 2'd3));
+      : preproc_enable
+          ? (preproc_s_ready && (!preproc_luma_beat || core_ready_now))
+          : core_ready_now;
   assign frame_start_accept = stream_in_valid && stream_in_ready && stream_in_sop;
+
+  domofon_cnn_preproc #(.InW(1920), .InH(1080)) u_preproc (
+      .clk(clk), .rst_n(rst_n),
+      .frame_start(frame_start_accept),
+      .cfg_enable(preproc_enable),
+      .lut_we(preproc_lut_we), .lut_addr(preproc_lut_addr), .lut_data(preproc_lut_data),
+      .s_data(ast_in_data), .s_valid(ast_in_valid), .s_ready(preproc_s_ready),
+      .m_data(preproc_m_data), .m_valid(preproc_m_valid), .m_ready(preproc_m_ready),
+      .m_sop(preproc_m_sop), .m_eop(preproc_m_eop),
+      .luma_beat(preproc_luma_beat),
+      .busy(preproc_busy_w)
+  );
 
   always_ff @(posedge clk) begin
     if (!rst_n)                 gray_sel <= 2'd0;
@@ -681,6 +757,13 @@ module domofon_edge_accel_mm #(
       cfg_light_w <= 16'd0;
       cfg_light_h <= 16'd0;
       cfg_edge_threshold <= 32'd96;
+      // Off out of reset: the host enables it after uploading the
+      // quantisation table, and until then the stream is plain luma.
+      preproc_en_r     <= 1'b0;
+      preproc_base_r   <= 32'd0;
+      preproc_lut_ptr  <= 12'd0;
+      preproc_lut_wr   <= 1'b0;
+      preproc_lut_byte <= 8'd0;
       src_addr <= 64'd0;
       edge_addr <= 64'd0;
       gray_addr <= 64'd0;
@@ -716,6 +799,13 @@ module domofon_edge_accel_mm #(
         status_done <= 1'b1;
       end
 
+      // One clock wide, and the pointer moves after it: the write above sets
+      // preproc_lut_wr, this clears it and steps to the next entry.
+      if (preproc_lut_wr) begin
+        preproc_lut_wr  <= 1'b0;
+        preproc_lut_ptr <= preproc_lut_ptr + 12'd1;
+      end
+
       if (avs_write) begin
         unique case (avs_address)
           ADDR_CONTROL: begin
@@ -741,6 +831,15 @@ module domofon_edge_accel_mm #(
           ADDR_FRAME_SIZE: begin
             cfg_width <= avs_writedata[15:0];
             cfg_height <= avs_writedata[31:16];
+          end
+          ADDR_PREPROC_CTRL: begin
+            preproc_en_r <= avs_writedata[0];
+            if (avs_writedata[1]) preproc_lut_ptr <= 12'd0;
+          end
+          ADDR_PREPROC_BASE: preproc_base_r <= avs_writedata;
+          ADDR_PREPROC_LUT: begin
+            preproc_lut_byte <= avs_writedata[7:0];
+            preproc_lut_wr   <= 1'b1;
           end
           ADDR_FACE_ROI_XY: begin
             cfg_face_x <= avs_writedata[15:0];
@@ -863,6 +962,15 @@ module domofon_edge_accel_mm #(
         ADDR_CNN_WORDS:     avs_readdata = cnn_words_count;
         ADDR_FPGA_ID:       avs_readdata = {FPGA_ID_MAGIC, FPGA_IFACE_VERSION};
         ADDR_FPGA_CAPS:     avs_readdata = FPGA_CAPS;
+        ADDR_PREPROC_CTRL:  avs_readdata = {31'd0, preproc_en_r};
+        ADDR_PREPROC_BASE:  avs_readdata = preproc_base_r;
+        // wr_drained is what gates starting the engine, not diagnostics: the
+        // pre-processor produces the detector's input, so its writes have to
+        // have landed first.
+        ADDR_PREPROC_STATUS: avs_readdata = {29'd0,
+                                             !preproc_geom_ok,
+                                             preproc_wr_drained,
+                                             preproc_busy_w};
         default: avs_readdata = 32'd0;
       endcase
     end

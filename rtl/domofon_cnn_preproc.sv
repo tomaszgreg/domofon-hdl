@@ -65,6 +65,12 @@ module domofon_cnn_preproc #(
     output logic        m_sop,
     output logic        m_eop,
 
+    // High while the beat on the wire carries luma. The pixel core beside
+    // this block consumes only those; the chroma rows of a group are not
+    // pixels and must not advance it. Low when disabled means every beat is
+    // luma, which is the stream as it is today.
+    output logic        luma_beat,
+
     output logic        busy
 );
 
@@ -260,6 +266,7 @@ module domofon_cnn_preproc #(
                     ((state == ST_Y) && y_last_byte));
 
   assign busy = (state != ST_IDLE) || p1_v || p2_v || p3_emit;
+  assign luma_beat = !cfg_enable || (state == ST_Y);
 
   // ------------------------------------------------------------------
   // Accumulator access. The address is known three clocks ahead, so the read
