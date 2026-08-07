@@ -203,7 +203,7 @@ jest przypieta co do bajtu przez `scripts/preproc_model.py`.
 | --- | --- | --- | --- |
 | `0xd4` | `PREPROC_CTRL` | R/W | bit0 `enable`, bit1 `lut_rewind` (zapis 1 zeruje wskaznik tablicy, samoczyszczacy) |
 | `0xd8` | `PREPROC_BASE` | R/W | Adres bajtowy wyjscia w przestrzeni pamieci CNN; w praktyce `YUNET_BUF_IN + CNN_COMPACT_OFF` |
-| `0xdc` | `PREPROC_LUT` | W | Cztery kolejne wpisy tablicy kwantyzacji na zapis, bajt 0 pod najnizszym adresem; wskaznik inkrementuje sie sam |
+| `0xdc` | `PREPROC_LUT` | W | Jeden wpis tablicy kwantyzacji na zapis, w `writedata[7:0]`; wskaznik inkrementuje sie sam |
 | `0xe0` | `PREPROC_STATUS` | R | bit0 `busy`, bit1 `wr_drained`, bit2 `geom_mismatch` |
 
 ### `PREPROC_CTRL`
@@ -213,11 +213,19 @@ build mierzylby projekt, w ktorym preprocesora nie ma.
 
 ### `PREPROC_LUT`
 
-2296 wpisow, cztery na zapis, czyli 574 zapisy raz na starcie. Tablica sklada
-usrednienie 3x3 i kwantyzacje: suma dziewieciu bajtow ma tyle wlasnie mozliwych
-wartosci. Liczy ja host, bo juz ja liczy dla siebie -- dzieki temu odwrotnosc
-skali wejsciowej bloba nie wchodzi do tkaniny wcale i nie ma drugiej definicji
-kwantyzatora, ktora mogla by sie rozjechac z pierwsza.
+2296 wpisow, jeden na zapis, raz na starcie. Cztery upakowane w slowo
+trzeba by bylo rozlozyc na cztery takty, czyli albo zatrzymac magistrale,
+albo zalozyc, ze host nie zapisze szybciej -- przy 2296 wpisach raz przy
+starcie zaden z tych kosztow sie nie zwraca.
+
+Tablica sklada usrednienie 3x3 i kwantyzacje: suma dziewieciu bajtow ma tyle
+wlasnie mozliwych wartosci. Liczy ja host, bo juz ja liczy dla siebie -- dzieki
+temu odwrotnosc skali wejsciowej bloba nie wchodzi do tkaniny wcale i nie ma
+drugiej definicji kwantyzatora, ktora mogla by sie rozjechac z pierwsza.
+Zgodnosc obu jest sprawdzana: `TestPreprocLUTMatchesGoldenModel` w
+`prototyp/internal/auth` porownuje tablice hosta z `quant_lut.bin` z
+`scripts/preproc_model.py --dump`, czyli z dokladnie tymi bajtami, na ktorych
+przeszedl testbench.
 
 ### `PREPROC_STATUS`
 

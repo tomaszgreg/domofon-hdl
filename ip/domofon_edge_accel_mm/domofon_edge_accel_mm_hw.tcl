@@ -111,6 +111,47 @@ add_interface_port hough_out ast_hough_endofpacket endofpacket Output 1
 # always full 32-bit, never partial.
 add_interface_port hough_out ast_hough_empty empty Output 2
 
+# CNN engine control conduit: exported flat to golden_top, where the CNN
+# engine + AXI adapter live on the LPDDR4B axi4 clock. All signals are
+# quasi-static levels or toggle-sequence handshakes (2FF-synchronized on
+# the consumer side) -- see the port-list comment in
+# domofon_edge_accel_mm.sv. Declared as one conduit so qsys exports it as
+# plain wires without inferring any protocol.
+#
+# This has to match create_dma_subsystem.tcl's instantiation-level copy port
+# for port. The instantiation is what the subsystem wires up, but generation
+# cross-checks it against the component footprint declared here and fails with
+# "accel declares port X which is missing in file domofon_edge_accel_mm_0.ip"
+# for every port present in only one of the two.
+add_interface cnn_ctrl conduit end
+set_interface_property cnn_ctrl associatedClock clk
+set_interface_property cnn_ctrl associatedReset reset
+add_interface_port cnn_ctrl cnn_mem_owner mem_owner Output 1
+add_interface_port cnn_ctrl cnn_start_seq start_seq Output 1
+add_interface_port cnn_ctrl cnn_blob_base blob_base Output 32
+add_interface_port cnn_ctrl cnn_bufa bufa Output 32
+add_interface_port cnn_ctrl cnn_bufb bufb Output 32
+add_interface_port cnn_ctrl cnn_bufin bufin Output 32
+add_interface_port cnn_ctrl cnn_bufout bufout Output 32
+add_interface_port cnn_ctrl cnn_mem_addr mem_addr Output 32
+add_interface_port cnn_ctrl cnn_mem_wdata mem_wdata Output 32
+add_interface_port cnn_ctrl cnn_mem_wseq mem_wseq Output 1
+add_interface_port cnn_ctrl cnn_mem_rseq mem_rseq Output 1
+add_interface_port cnn_ctrl cnn_mem_flush_seq mem_flush_seq Output 1
+add_interface_port cnn_ctrl cnn_busy busy Input 1
+add_interface_port cnn_ctrl cnn_done done Input 1
+add_interface_port cnn_ctrl cnn_layer layer Input 6
+add_interface_port cnn_ctrl cnn_mem_rdata mem_rdata Input 32
+add_interface_port cnn_ctrl cnn_mem_rack_seq mem_rack_seq Input 1
+add_interface_port cnn_ctrl cnn_words_count words_count Input 32
+# Detector input pre-processor, on the same conduit.
+add_interface_port cnn_ctrl preproc_base pre_base Output 32
+add_interface_port cnn_ctrl preproc_m_data pre_m_data Output 32
+add_interface_port cnn_ctrl preproc_m_valid pre_m_valid Output 1
+add_interface_port cnn_ctrl preproc_m_ready pre_m_ready Input 1
+add_interface_port cnn_ctrl preproc_m_sop pre_m_sop Output 1
+add_interface_port cnn_ctrl preproc_wr_drained pre_wr_drained Input 1
+
 add_interface irq interrupt sender
 set_interface_property irq ENABLED false
 set_interface_property irq associatedAddressablePoint csr
