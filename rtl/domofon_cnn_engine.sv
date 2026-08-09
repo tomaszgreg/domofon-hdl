@@ -83,6 +83,24 @@ module domofon_cnn_engine #(
     logic [9:0]   pw_par_waddr;
     logic [96:0]  pw_par_wdata;
     logic         pw_w_valid, pw_w_ready;
+
+    // On-chip weight cache. PW reloads the layer's ENTIRE weight block from
+    // LPDDR4B for every 32-pixel block, so measured across YuNet it reads
+    // 211,456 words out of a blob that is 3,460 words long -- a 61x re-read,
+    // and 45% of PW's memory traffic. The widest layer's weight block is 128
+    // words (4KB), against 112 free M20K, so the whole thing fits on-chip
+    // several times over.
+    //
+    // Filled opportunistically from the FIRST block's normal load rather than
+    // by a separate pass: no extra traffic, and nothing to keep coherent.
+    // Cleared per layer. Layers whose block does not fit (SFace's FC has 6MB)
+    // simply never set wcache_ok and keep streaming.
+    localparam int WCacheWords = 512;
+    logic [255:0] wcache [WCacheWords];
+    logic [31:0]  wc_i;          // plain register index -- never an expression
+    logic [31:0]  wc_len;        // words in this layer's weight block
+    logic         wcache_fit;    // block fits the cache
+    logic         wcache_ok;     // cache holds THIS layer's weights
     logic [255:0] pw_w_data;
     logic         pw_out_valid;
     logic [127:0] pw_out_q;
@@ -637,6 +655,7 @@ module domofon_cnn_engine #(
         M_SETUP, M_STR, M_ACC, M_PUSH, // maxpool 2x2/2 (format v2, kind 3)
         R_SETUP, R_RD, R_PUSH, // resize nearest 2x (kind 4)
         A_SETUP, A_STR0, A_FILL0, A_STR1, A_FILL1, A_PUSH, // element-wise add (kind 5)
+        P_W_REPLAY,   // weights served from the on-chip cache
 
         S_NEXT, S_DONE
     } state_e;
@@ -1148,6 +1167,14 @@ module domofon_cnn_engine #(
                     in_tiles <= dv_icp / 32;
                     out_cpad <= ((d_out_c + 31) / 32) * 32;
                     oc_tiles <= (d_out_c + 15) / 16;
+                    // New layer: whatever the cache holds belongs to the old
+                    // one. Cleared HERE, per layer, not in P_GO which runs per
+                    // pixel block -- that would refill it 1,920 times and
+                    // defeat the whole point.
+                    wcache_ok  <= 1'b0;
+                    wc_len     <= 32'((((d_out_c + 15) / 16) * dv_icp / 32) << 4);
+                    wcache_fit <= ((((d_out_c + 15) / 16) * (dv_icp / 32)) << 4)
+                                  <= 32'(WCacheWords);
                     n_pix_total <= dv_np;
                     // Pixel block = PixBlock (see the parameter's comment).
                     // 32 was blocked until acc[] left flip-flops: the
@@ -1557,6 +1584,7 @@ module domofon_cnn_engine #(
                     pw_n_pix <= 6'(np);
                     pw_start <= 1'b1;
                     woff <= '0;
+                    wc_i <= '0;
                     // oc_tiles*in_tiles*512 from the REGISTERED tile counts
                     // (not the dv_icp mult output) so it isn't a mult->mult chain
                     wbytes <= (oc_tiles * in_tiles) << 9;
@@ -1573,7 +1601,18 @@ module domofon_cnn_engine #(
                 // by the synthetic TB's drop counters, drops at exactly
                 // slot-multiple counts (32/48/64).
                 P_W_STR: begin
-                    if (pw_w_ready && !pw_w_valid && of_empty && !str_active && !rd_stream_start) begin
+                    // Same burst rhythm as the streaming path: enter on the
+                    // same guard, then push 16 beats back to back. The first
+                    // version gated every beat on !pw_w_valid, which -- since
+                    // pw_w_valid is a 1-cycle pulse -- fed one word every OTHER
+                    // cycle and made the cache SLOWER than the memory it was
+                    // meant to replace (simulated cycles 7,858,168 ->
+                    // 7,926,558).
+                    if (wcache_ok && pw_w_ready && !pw_w_valid) begin
+                        cnt <= '0;
+                        state <= P_W_REPLAY;
+                    end else if (!wcache_ok && pw_w_ready && !pw_w_valid && of_empty
+                                 && !str_active && !rd_stream_start) begin
                         rd_stream_start <= 1'b1;
                         rd_stream_addr  <= cfg_blob_base + d_waddr + woff;
                         rd_stream_len   <= 12'd16;
@@ -1586,14 +1625,32 @@ module domofon_cnn_engine #(
                         pw_w_data  <= rd_data;
                         pw_w_valid <= 1'b1;   // 1-cycle pulse per beat
                         cnt <= cnt + 32'd1;
+                        if (wcache_fit) begin
+                            wcache[wc_i[8:0]] <= rd_data;
+                            wc_i <= wc_i + 32'd1;
+                        end
                         if (cnt + 32'd1 >= 32'd16) begin
                             if (woff + 512 >= wbytes) begin
+                                // whole block seen: it is now cached
+                                if (wcache_fit) wcache_ok <= 1'b1;
                                 state <= P_WAIT;
                             end else begin
                                 woff <= woff + 32'd512;
                                 state <= P_W_STR;
                             end
                         end
+                    end
+                end
+                // Same beats, same 1-cycle pulses, no memory involved.
+                P_W_REPLAY: begin
+                    pw_w_data  <= wcache[wc_i[8:0]];
+                    pw_w_valid <= 1'b1;          // 1 beat per cycle, as the stream does
+                    cnt <= cnt + 32'd1;
+                    if (wc_i + 32'd1 >= wc_len) begin
+                        state <= P_WAIT;
+                    end else begin
+                        wc_i <= wc_i + 32'd1;
+                        if (cnt + 32'd1 >= 32'd16) state <= P_W_STR;  // next burst
                     end
                 end
                 P_WAIT: begin
