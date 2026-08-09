@@ -95,7 +95,12 @@ module domofon_cnn_engine #(
     // by a separate pass: no extra traffic, and nothing to keep coherent.
     // Cleared per layer. Layers whose block does not fit (SFace's FC has 6MB)
     // simply never set wcache_ok and keep streaming.
-    localparam int WCacheWords = 512;
+    // 128 words, not 512: YuNet's widest weight block is exactly 128 (L13 and
+    // friends, 64 in x 64 out), and SFace's PW layers are far past any cache
+    // this size so they gain nothing from the extra depth either way. The
+    // first cut used 512 and cost 15 MHz of clk_cnn (205.13 -> 190.37) for
+    // depth nothing uses.
+    localparam int WCacheWords = 128;
     logic [255:0] wcache [WCacheWords];
     logic [31:0]  wc_i;          // plain register index -- never an expression
     logic [31:0]  wc_len;        // words in this layer's weight block
@@ -1626,7 +1631,7 @@ module domofon_cnn_engine #(
                         pw_w_valid <= 1'b1;   // 1-cycle pulse per beat
                         cnt <= cnt + 32'd1;
                         if (wcache_fit) begin
-                            wcache[wc_i[8:0]] <= rd_data;
+                            wcache[wc_i[6:0]] <= rd_data;
                             wc_i <= wc_i + 32'd1;
                         end
                         if (cnt + 32'd1 >= 32'd16) begin
@@ -1643,7 +1648,7 @@ module domofon_cnn_engine #(
                 end
                 // Same beats, same 1-cycle pulses, no memory involved.
                 P_W_REPLAY: begin
-                    pw_w_data  <= wcache[wc_i[8:0]];
+                    pw_w_data  <= wcache[wc_i[6:0]];
                     pw_w_valid <= 1'b1;          // 1 beat per cycle, as the stream does
                     cnt <= cnt + 32'd1;
                     if (wc_i + 32'd1 >= wc_len) begin
