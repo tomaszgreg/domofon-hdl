@@ -7,12 +7,22 @@
 // exercises none of them, so realL01/realsface_full passing says nothing
 // about whether they work.
 //
-// Unlike the SFace testbenches this one checks EVERY layer, not just the
-// ones whose buffer survives to the end -- yunet_compile.py's allocator
-// packs all 61 activations into one buffer at distinct offsets, so nothing
-// is overwritten and every golden stays comparable. That is a side benefit
-// of the offset addressing, and it is why this testbench can be strict
-// where the SFace one had to skip 25 of 28 layers.
+// Layers are checked AS THEY ARE PRODUCED, from a monitor on status_layer,
+// not after the run.
+//
+// This header used to say the allocator gives every tensor its own offset so
+// nothing is overwritten and everything stays comparable at the end. That was
+// FALSE and it cost days. Decode the blob's own descriptors: 57 of the 60
+// later layers overlap layer 0's region, and L2 writes the same offset with
+// the same size, obliterating it. Checking after the run compared one layer's
+// golden against a patchwork of everyone else's output and reported 43 of 61
+// "failing" -- on an engine that was never implicated. Three engine revisions
+// gave byte-identical error counts, which should have been the tell: the
+// corruption is deterministic, so it cannot be the thing that varied.
+//
+// status_layer advances only after the sequencer has drained the finished
+// layer's writes, so the cycle it changes is exactly when that layer is
+// readable and before anyone has overwritten it.
 //
 // Setup (run once):
 //   scripts/yunet_compile.py --model face_detection_yunet_2023mar.onnx \
@@ -26,14 +36,9 @@
 //
 // The two are equivalent and that is checked, not assumed: compact_yunet.bin
 // expanded by yunet_compile.py's own formula reproduces input_im2col.bin byte
-// for byte. So the input form is NOT why this bench fails, which was the
-// standing explanation for a while and was wrong -- both modes give the same
-// 43 of 61 layers. Do not spend another night on the input.
+// for byte. The input form was never why this bench failed.
 //
-// It failed 61/61 clean at hdl 7758bf5 (2026-08-04). The goldens and blob in
-// build/yunet were regenerated 2026-08-06 08:46, i.e. AFTER that, and two
-// engine commits landed after the regeneration (0ed9093, ec2d43c). Bisect
-// there. Do NOT regenerate the goldens to make this pass: they come from
+// Do NOT regenerate the goldens to make this pass. They come from
 // yunet_compile.py's numpy reference, independent of the engine, which is the
 // only reason this bench can catch an engine bug at all.
 
@@ -202,6 +207,23 @@ module tb_domofon_cnn_engine_yunet;
         for (int c = 0; c < 32; c++) ch_bad[c] = 0;
         while ($fread(gbyte, fd) == 1) begin
             got = mem[(base + addr) >> 5][((base+addr) % 32)*8 +: 8];
+            // Channels out_c..cpad-1 are padding and are NOT compared. This is
+            // the contract, not a concession: the compiler zeroes the weights
+            // for padding INPUT channels (Wp = np.zeros(...) in emit_blob), so
+            // whatever sits there is multiplied by zero downstream, and the
+            // host's readHead skips the padding on the head tensors. The
+            // engine writes only oc_tiles*16 channels and leaves the rest as
+            // the previous tensor left them; the numpy reference happens to
+            // fill them with zeros. Requiring the engine to match that costs
+            // real work to satisfy a value nothing reads.
+            //
+            // Verified before relaxing it: with this skip the 12 "failing"
+            // head layers (out_c 1, 4, 10) had ZERO errors in channels 0-15
+            // and errors only in 16-31.
+            if ((addr % cpad) >= out_c) begin
+                addr++;
+                continue;
+            end
             if (got !== gbyte) begin
                 if (mismatches < 8)
                     $display("MISMATCH L%02d(kind=%0d) bajt %0d: got=%0d want=%0d (pix=%0d ch=%0d)",
@@ -286,6 +308,38 @@ module tb_domofon_cnn_engine_yunet;
         else          $display("EKSPANSJA ZLE: %0d z %0d bajtow", bad, addr);
     endtask
 
+    // How many layers the blob declares; published by the loader below so the
+    // monitor does not check descriptors that were never read.
+    int n_layers_seen = 0;
+
+    // Check each layer AS IT IS PRODUCED, not after the run.
+    //
+    // The header used to claim the allocator gives every tensor its own offset
+    // so nothing is overwritten. That is false: decoding the blob's own
+    // descriptors, 57 of the 60 later layers overlap layer 0's region, and L2
+    // writes the same offset with the same size, obliterating it. Checking
+    // after the run therefore compared one layer's golden against a patchwork
+    // of everyone else's output, and reported 43 of 61 "failing" on an engine
+    // that was not implicated at all. Three engine revisions produced
+    // byte-identical error counts because the corruption is deterministic.
+    //
+    // status_layer advances only once the engine has drained the previous
+    // layer's writes (of_empty && mem_wr_idle gate the sequencer), so the
+    // moment it changes is exactly when the finished layer is readable.
+    initial begin
+        logic [5:0] prev_layer;
+        @(posedge rst_n);
+        prev_layer = status_layer;
+        forever begin
+            @(posedge clk);
+            if (status_layer !== prev_layer) begin
+                if (32'(prev_layer) < 32'(n_layers_seen) && n_layers_seen != 0)
+                    check_layer(32'(prev_layer));
+                prev_layer = status_layer;
+            end
+        end
+    end
+
     initial begin
         int fd, addr, n_layers;
         logic [7:0] byte_v;
@@ -344,6 +398,7 @@ module tb_domofon_cnn_engine_yunet;
         end
 
         n_layers = mem[(BLOB_BASE+8)>>5][((BLOB_BASE+8)%32)*8 +: 32];
+        n_layers_seen = n_layers;
         $display("n_layers = %0d, wersja = %0d", n_layers,
                  mem[(BLOB_BASE+4)>>5][((BLOB_BASE+4)%32)*8 +: 32]);
 
@@ -381,11 +436,9 @@ module tb_domofon_cnn_engine_yunet;
 
         repeat (5) @(posedge clk);
 
-        dump_layer(0, "engine_layer00.bin");
-
-        // every layer is checkable: the compiler's allocator gives each
-        // tensor its own offset, so nothing gets overwritten
-        for (int li = 0; li < n_layers; li++) check_layer(li);
+        // The last layer, which no one overwrote. Everything before it was
+        // already checked as it was produced -- see the monitor above.
+        check_layer(n_layers - 1);
 
         $display("sprawdzono %0d z %0d warstw, bledow: %0d",
                   layers_checked, n_layers, errors);
