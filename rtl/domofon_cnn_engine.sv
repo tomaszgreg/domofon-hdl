@@ -1177,9 +1177,6 @@ module domofon_cnn_engine #(
                     // pixel block -- that would refill it 1,920 times and
                     // defeat the whole point.
                     wcache_ok  <= 1'b0;
-                    wc_len     <= 32'((((d_out_c + 15) / 16) * dv_icp / 32) << 4);
-                    wcache_fit <= ((((d_out_c + 15) / 16) * (dv_icp / 32)) << 4)
-                                  <= 32'(WCacheWords);
                     n_pix_total <= dv_np;
                     // Pixel block = PixBlock (see the parameter's comment).
                     // 32 was blocked until acc[] left flip-flops: the
@@ -1590,6 +1587,16 @@ module domofon_cnn_engine #(
                     pw_start <= 1'b1;
                     woff <= '0;
                     wc_i <= '0;
+                    // From the REGISTERED tile counts, as wbytes below already
+                    // is, and narrow: oc_tiles and in_tiles are small, so this
+                    // is 8x8. The first version derived these from d_out_c and
+                    // dv_icp in S_DERIVE3 -- two 32x32 multiplies on values
+                    // computed in the same cycle -- and cost clk_cnn 205 -> 181
+                    // MHz against a 180 target. The comment on wbytes warns
+                    // about exactly that chain.
+                    wc_len     <= 32'((oc_tiles[7:0] * in_tiles[7:0]) << 4);
+                    wcache_fit <= 32'((oc_tiles[7:0] * in_tiles[7:0]) << 4)
+                                  <= 32'(WCacheWords);
                     // oc_tiles*in_tiles*512 from the REGISTERED tile counts
                     // (not the dv_icp mult output) so it isn't a mult->mult chain
                     wbytes <= (oc_tiles * in_tiles) << 9;
