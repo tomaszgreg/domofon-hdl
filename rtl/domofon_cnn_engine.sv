@@ -201,6 +201,20 @@ module domofon_cnn_engine #(
     logic [31:0] mp_oy, mp_ox, mp_ct;
     logic [1:0]  mp_step;              // which corner of the window
     logic [255:0] mp_acc;
+    // Per-tile partial maxima, so one output pixel's whole even row (and then
+    // its whole odd row) can be READ AS ONE STREAM instead of a blocking
+    // round trip per word. A pixel's in_tiles tiles are contiguous in memory
+    // and the window's two columns are adjacent, so those 2*in_tiles words
+    // are consecutive -- exactly what the stream engine wants.
+    //
+    // Measured before the change: maxpool 21.72ms of a 101ms inference for
+    // 0.6 of 240 MMAC, at 153-307 cycles per output pixel, because M_RD
+    // issued one read and waited for it, four or eight times per pixel.
+    localparam int MpMaxTiles = 8;   // 256 input channels; YuNet's deepest is 2
+    logic [255:0] mp_accs [MpMaxTiles];
+    logic [11:0]  mp_i;              // response index inside the current stream
+    logic [31:0]  mp_t;              // tile the current response belongs to
+    logic         mp_row;            // 0 = even input row, 1 = odd
     logic [31:0] mp_push_addr;
     // Maxpool writes its output tiles in exactly the order they are laid out
     // (ct innermost, then ox, then oy), so the destination address is simply
@@ -578,7 +592,7 @@ module domofon_cnn_engine #(
         P_BLK, P_ACT_STR, P_ACT_FEED, P_GO, P_W_STR, P_W_FEED, P_WAIT,
         D_TILE, D_PAR_RD, D_PAR_W, D_GO, D_W_STR, D_W_FEED,
         D_FEED_RD, D_FEED_PUSH, D_WAIT,
-        M_SETUP, M_RD, M_PUSH, // maxpool 2x2/2 (format v2, kind 3)
+        M_SETUP, M_STR, M_ACC, M_PUSH, // maxpool 2x2/2 (format v2, kind 3)
         R_SETUP, R_RD, R_PUSH, // resize nearest 2x (kind 4)
         A_SETUP, A_RD0, A_RD1, A_PUSH, // element-wise add (kind 5)
 
@@ -588,7 +602,7 @@ module domofon_cnn_engine #(
 
     // maxpool write path (declared here: needs `state` and the enum above)
     assign mp_push = (state == M_PUSH) && of_room;
-    assign mp_push_data = mp_acc;
+    assign mp_push_data = mp_accs[mp_ct[2:0]];
     // maxpool keeps the channel count, so out_tiles == in_tiles
     assign mp_push_addr = mp_addr_r;
 
@@ -1144,42 +1158,70 @@ module domofon_cnn_engine #(
                 // indices: ((row*in_w + col)*in_tiles + ct).
                 M_SETUP: begin
                     mp_row_stride <= 32'(d_in_w[15:0] * dv_icp[15:0]);
-                    state <= M_RD;
+                    mp_row <= 1'b0;
+                    state <= M_STR;
                 end
-                M_RD: begin
-                    if (!rd_req) begin
-                        rd_req  <= 1'b1;
-                        rd_addr <= mp_src_base_r
-                            + (mp_step[1] ? mp_row_stride : 32'd0)
-                            + (mp_step[0] ? mp_tile32    : 32'd0);
-                    end else if (rd_done) begin
-                        rd_req <= 1'b0;
-                        mp_acc <= (mp_step == 2'd0) ? rd_data
-                                                    : max_i8x32(mp_acc, rd_data);
-                        if (mp_step == 2'd3) state <= M_PUSH;
-                        else                 mp_step <= mp_step + 2'd1;
+
+                // One stream per input row of the 2x2 window: 2*in_tiles
+                // consecutive words, issued back to back instead of one
+                // blocking round trip each.
+                M_STR: begin
+                    if (of_empty && !str_active && !rd_stream_start) begin
+                        rd_stream_start <= 1'b1;
+                        rd_stream_addr  <= mp_src_base_r
+                                           + (mp_row ? mp_row_stride : 32'd0);
+                        rd_stream_len   <= 12'(in_tiles << 1);
+                        mp_i <= '0;
+                        mp_t <= '0;
+                        state <= M_ACC;
+                    end
+                end
+
+                // Responses arrive in issue order, so word i belongs to tile
+                // i mod in_tiles: the stream walks (col0,t0..tN-1) then
+                // (col1,t0..tN-1). The first in_tiles words of the FIRST row
+                // initialise their accumulator; everything after maxes into it.
+                M_ACC: begin
+                    if (rd_done) begin
+                        if (!mp_row && mp_i < 12'(in_tiles))
+                            mp_accs[mp_t[2:0]] <= rd_data;
+                        else
+                            mp_accs[mp_t[2:0]] <= max_i8x32(mp_accs[mp_t[2:0]],
+                                                            rd_data);
+                        if (mp_t + 32'd1 < in_tiles) mp_t <= mp_t + 32'd1;
+                        else                         mp_t <= '0;
+                        if (mp_i + 12'd1 == 12'(in_tiles << 1)) begin
+                            if (!mp_row) begin
+                                mp_row <= 1'b1;
+                                state  <= M_STR;
+                            end else begin
+                                mp_row <= 1'b0;
+                                state  <= M_PUSH;
+                            end
+                        end else begin
+                            mp_i <= mp_i + 12'd1;
+                        end
                     end
                 end
                 M_PUSH: begin
                     if (of_room) begin
-                        mp_step <= 2'd0;
                         mp_addr_r <= mp_addr_r + 32'd32;
-                        // source column walks two input columns per output
-                        // one, so the ox step is tile32+32 (last tile of the
-                        // even column -> tile 0 two columns on), same shape
-                        // as the resize write side.
+                        // The source no longer advances per tile: one stream
+                        // already covered every tile of both input columns, so
+                        // this loop only drains the accumulators. The ox step
+                        // is therefore the whole window width, 2*tile32, where
+                        // the per-tile version reached the same place as
+                        // (in_tiles-1)*32 + tile32 + 32.
                         if (mp_ct + 32'd1 < in_tiles) begin
                             mp_ct <= mp_ct + 32'd1;
-                            mp_src_col    <= mp_src_col + 32'd32;
-                            mp_src_base_r <= mp_src_base_r + 32'd32;
-                            state <= M_RD;
+                            state <= M_PUSH;
                         end else begin
                             mp_ct <= '0;
                             if (mp_ox + 32'd1 < d_out_w) begin
                                 mp_ox <= mp_ox + 32'd1;
-                                mp_src_col    <= mp_src_col + mp_tile32 + 32'd32;
-                                mp_src_base_r <= mp_src_base_r + mp_tile32 + 32'd32;
-                                state <= M_RD;
+                                mp_src_col    <= mp_src_col + (mp_tile32 << 1);
+                                mp_src_base_r <= mp_src_base_r + (mp_tile32 << 1);
+                                state <= M_STR;
                             end else begin
                                 mp_ox <= '0;
                                 if (mp_oy + 32'd1 < d_out_h) begin
@@ -1187,7 +1229,7 @@ module domofon_cnn_engine #(
                                     mp_src_row    <= mp_src_row + (mp_row_stride << 1);
                                     mp_src_col    <= '0;
                                     mp_src_base_r <= mp_src_row + (mp_row_stride << 1);
-                                    state <= M_RD;
+                                    state <= M_STR;
                                 end else begin
                                     // S_NEXT already waits for the collect
                                     // pipeline, the FIFO and posted writes
