@@ -430,6 +430,13 @@ def main():
     ap.add_argument("--h", type=int, default=384)
     ap.add_argument("--w", type=int, default=640)
     ap.add_argument("--calib", nargs="*", default=[])
+    ap.add_argument("--golden-image",
+                    help="frame to build the goldens from; use a real 16:9 camera "
+                         "frame with --golden-letterbox")
+    ap.add_argument("--golden-letterbox", action="store_true",
+                    help="build the golden frame the way production does "
+                         "(aspect-preserving resize plus black rows) instead of "
+                         "stretching it; calibration and the blob are untouched")
     ap.add_argument("--no-buffer-reuse", action="store_true",
                     help="kazdy tensor dostaje wlasny obszar (14.8MB) -- pozwala testbenchowi sprawdzic wszystkie warstwy zamiast tylko ostatniego zapisu do bufora")
     args = ap.parse_args()
@@ -463,7 +470,29 @@ def main():
     qops = quantize(args.model, ops, scale)
 
     # --- int8 pass on the first frame, and how far it drifts from fp32 ---
-    x0 = frames[0].astype(np.float32).transpose(2, 0, 1)
+    #
+    # --golden-letterbox changes ONLY this frame, never the calibration set, so
+    # in_scale and every per-layer scale -- and therefore the blob -- come out
+    # byte-identical to a normal run. That is the point: it lets the testbench
+    # exercise the geometry production actually feeds (aspect-preserving resize
+    # plus black rows at the bottom) against the very blob production runs,
+    # rather than the stretched frame the calibration path builds.
+    if args.golden_letterbox:
+        # --golden-image matters here: the calibration set is already 640x384,
+        # so letterboxing it produces zero black rows and tests nothing new.
+        # Point this at a real 16:9 camera frame to get the 640x360 + 24 rows
+        # production actually feeds.
+        src = cv2.imread(args.golden_image or args.calib[0])
+        if src is None:
+            sys.exit(f"nie wczytano obrazu wzorcowego {args.golden_image}")
+        h_fit = int(round(src.shape[0] * (args.w / src.shape[1])))
+        h_fit = min(h_fit, args.h)
+        box = np.zeros((args.h, args.w, 3), np.uint8)
+        box[:h_fit] = cv2.resize(src, (args.w, h_fit))
+        print(f"goldeny z letterboxa: {args.w}x{h_fit} + {args.h - h_fit} czarnych wierszy")
+        x0 = box.astype(np.float32).transpose(2, 0, 1)
+    else:
+        x0 = frames[0].astype(np.float32).transpose(2, 0, 1)
     xq = np.clip(np.round(x0 / in_scale), -INT8_MAX, INT8_MAX).astype(np.int8)
     goldens = []
     ivals = int_forward(qops, xq, goldens)
@@ -516,6 +545,17 @@ def main():
         os.makedirs(args.golden, exist_ok=True)
         xq.transpose(1, 2, 0).astype(np.int8).tofile(
             os.path.join(args.golden, "input_int8.bin"))
+
+        # The compact form the fabric expander reads: 4 bytes per pixel
+        # (3 channels + one pad), which is what CNNQuantizeInputCompact builds
+        # on the host and what the pre-processor writes. Emitted here so the
+        # golden set is self-contained -- compact_yunet.bin used to appear from
+        # nowhere, and a testbench fed a compact image from a DIFFERENT run than
+        # its goldens would fail in a way that looks exactly like an engine bug.
+        hwc = xq.transpose(1, 2, 0).astype(np.int8)
+        compact = np.zeros((hwc.shape[0], hwc.shape[1], 4), np.int8)
+        compact[:, :, :3] = hwc
+        compact.tofile(os.path.join(args.golden, "compact_yunet.bin"))
 
         # im2col-expanded input, NHWC with the 27 (ky,kx,c) channels padded
         # to 32. The engine's own expander is hardcoded to SFace's 112x112
