@@ -298,6 +298,21 @@ module domofon_cnn_engine #(
     // in a comparison, which is why an address-only sweep missed it.
     logic [31:0] ad_total;
     logic [255:0] ad_a;
+    // Same treatment maxpool got, and for the same reason: A_RD0/A_RD1 were
+    // two blocking round trips per 32B word, 306 cycles per output pixel for
+    // one saturating add. Both operands walk the tensor linearly, so a run of
+    // words is consecutive in each -- one stream per operand per chunk.
+    //
+    // Two buffers rather than one with a read-modify-write: it keeps the adder
+    // exactly where it already is (the FIFO write), and both arrays are read
+    // at a PLAIN REGISTER index. Indexing by an expression is what cost the
+    // maxpool array 2,095 ALMs and 15 MHz.
+    localparam int AdChunk = 16;
+    logic [255:0] ad_bufa [AdChunk];
+    logic [255:0] ad_bufb [AdChunk];
+    logic [31:0]  ad_n;              // words in the current chunk
+    logic [31:0]  ad_i;              // fill index / push index
+    logic [31:0]  ad_wr;
 
     function automatic logic [255:0] add_sat_i8x32(input logic [255:0] a,
                                                    input logic [255:0] b);
@@ -496,7 +511,8 @@ module domofon_cnn_engine #(
                 end else if (ad_push) begin
                     of_addr[of_wr[6:0]] <= cur_dst_base + (ad_idx << 5);
                     of_strb[of_wr[6:0]] <= 32'hFFFF_FFFF;
-                    of_data[of_wr[6:0]] <= add_sat_i8x32(ad_a, rd_data);
+                    of_data[of_wr[6:0]] <= add_sat_i8x32(ad_bufa[ad_wr[3:0]],
+                                                        ad_bufb[ad_wr[3:0]]);
                     of_wr <= of_wr + 8'd1;
                 end
             end
@@ -620,7 +636,7 @@ module domofon_cnn_engine #(
         D_FEED_RD, D_FEED_PUSH, D_WAIT,
         M_SETUP, M_STR, M_ACC, M_PUSH, // maxpool 2x2/2 (format v2, kind 3)
         R_SETUP, R_RD, R_PUSH, // resize nearest 2x (kind 4)
-        A_SETUP, A_RD0, A_RD1, A_PUSH, // element-wise add (kind 5)
+        A_SETUP, A_STR0, A_FILL0, A_STR1, A_FILL1, A_PUSH, // element-wise add (kind 5)
 
         S_NEXT, S_DONE
     } state_e;
@@ -1395,35 +1411,63 @@ module domofon_cnn_engine #(
                 // assigned in the dispatch cycle so dv_icp>>5 stands in for it.
                 A_SETUP: begin
                     ad_total <= 32'(dv_npx[15:0] * (dv_icp[20:5]));
-                    state <= A_RD0;
+                    state <= A_STR0;
                 end
 
                 // ad_idx walks the whole tensor in 32B words; both operands
                 // live in the same buffer select, at src_off and src2_off.
-                A_RD0: begin
-                    if (!rd_req) begin
-                        rd_req  <= 1'b1;
-                        rd_addr <= cur_src_base + (ad_idx << 5);
-                    end else if (rd_done) begin
-                        rd_req <= 1'b0;
-                        ad_a   <= rd_data;
-                        state  <= A_RD1;
+                A_STR0: begin
+                    if (of_empty && !str_active && !rd_stream_start) begin
+                        automatic logic [31:0] n =
+                            (ad_idx + AdChunk <= ad_total) ? 32'(AdChunk)
+                                                           : (ad_total - ad_idx);
+                        rd_stream_start <= 1'b1;
+                        rd_stream_addr  <= cur_src_base + (ad_idx << 5);
+                        rd_stream_len   <= 12'(n);
+                        ad_n <= n;
+                        ad_i <= '0;
+                        state <= A_FILL0;
                     end
                 end
-                A_RD1: begin
-                    if (!rd_req) begin
-                        rd_req  <= 1'b1;
-                        rd_addr <= buf_base(d_src) + d_src2_off + (ad_idx << 5);
-                    end else if (rd_done) begin
-                        rd_req <= 1'b0;
-                        state  <= A_PUSH;   // rd_data still valid for the push
+                A_FILL0: begin
+                    if (rd_done) begin
+                        ad_bufa[ad_i[3:0]] <= rd_data;
+                        if (ad_i + 32'd1 == ad_n) state <= A_STR1;
+                        else                      ad_i <= ad_i + 32'd1;
+                    end
+                end
+                A_STR1: begin
+                    if (of_empty && !str_active && !rd_stream_start) begin
+                        rd_stream_start <= 1'b1;
+                        rd_stream_addr  <= buf_base(d_src) + d_src2_off
+                                           + (ad_idx << 5);
+                        rd_stream_len   <= 12'(ad_n);
+                        ad_i <= '0;
+                        state <= A_FILL1;
+                    end
+                end
+                A_FILL1: begin
+                    if (rd_done) begin
+                        ad_bufb[ad_i[3:0]] <= rd_data;
+                        if (ad_i + 32'd1 == ad_n) begin
+                            ad_wr <= '0;
+                            ad_i  <= '0;
+                            state <= A_PUSH;
+                        end else begin
+                            ad_i <= ad_i + 32'd1;
+                        end
                     end
                 end
                 A_PUSH: begin
                     if (of_room) begin
-                        if (ad_idx + 32'd1 < ad_total) begin
+                        ad_wr <= ad_wr + 32'd1;
+                        if (ad_i + 32'd1 < ad_n) begin
+                            ad_i   <= ad_i + 32'd1;
                             ad_idx <= ad_idx + 32'd1;
-                            state  <= A_RD0;
+                            state  <= A_PUSH;
+                        end else if (ad_idx + 32'd1 < ad_total) begin
+                            ad_idx <= ad_idx + 32'd1;
+                            state  <= A_STR0;
                         end else begin
                             state <= S_NEXT;
                         end
