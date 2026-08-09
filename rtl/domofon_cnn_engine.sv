@@ -210,10 +210,29 @@ module domofon_cnn_engine #(
     // Measured before the change: maxpool 21.72ms of a 101ms inference for
     // 0.6 of 240 MMAC, at 153-307 cycles per output pixel, because M_RD
     // issued one read and waited for it, four or eight times per pixel.
-    localparam int MpMaxTiles = 8;   // 256 input channels; YuNet's deepest is 2
-    logic [255:0] mp_accs [MpMaxTiles];
+    // Sized in ACCUMULATORS, not pixels: one chunk holds mp_px output pixels of
+    // in_tiles tiles each, so a deep layer takes fewer pixels per chunk and the
+    // array stays one size. 16 x 256b is 4Kb.
+    //
+    // Chunking matters as much as streaming did. With one pixel per chunk the
+    // of_empty gate in front of every stream put the previous pixel's WRITE
+    // round trip in series with the next pixel's reads, which is why L3
+    // (in_tiles=1, one output word per pixel) gained 4% while L12 (in_tiles=2)
+    // gained 49%. Consecutive output pixels read adjacent input columns, so
+    // 2*mp_px*in_tiles words are still consecutive -- one stream amortises both
+    // the memory latency and the of_empty wait across the whole chunk.
+    localparam int MpAccs = 16;
+    logic [255:0] mp_accs [MpAccs];
     logic [11:0]  mp_i;              // response index inside the current stream
+    logic [11:0]  mp_words;          // words in the current chunk's stream
     logic [31:0]  mp_t;              // tile the current response belongs to
+    logic         mp_c;              // which of the window's two columns
+    logic [31:0]  mp_base;           // mp_p * in_tiles, kept by adding
+    logic [31:0]  mp_px;             // pixels per chunk for this layer
+    logic [31:0]  mp_chunk;          // pixels in the CURRENT chunk (tail may be short)
+    logic [31:0]  mp_cstride;        // source bytes the whole chunk covers
+    logic [31:0]  mp_pdone;          // pixels pushed from this chunk
+    logic [31:0]  mp_wr;             // linear accumulator index for the push
     logic         mp_row;            // 0 = even input row, 1 = odd
     logic [31:0] mp_push_addr;
     // Maxpool writes its output tiles in exactly the order they are laid out
@@ -602,7 +621,7 @@ module domofon_cnn_engine #(
 
     // maxpool write path (declared here: needs `state` and the enum above)
     assign mp_push = (state == M_PUSH) && of_room;
-    assign mp_push_data = mp_accs[mp_ct[2:0]];
+    assign mp_push_data = mp_accs[mp_wr[3:0]];
     // maxpool keeps the channel count, so out_tiles == in_tiles
     assign mp_push_addr = mp_addr_r;
 
@@ -1159,6 +1178,15 @@ module domofon_cnn_engine #(
                 M_SETUP: begin
                     mp_row_stride <= 32'(d_in_w[15:0] * dv_icp[15:0]);
                     mp_row <= 1'b0;
+                    // Pixels per chunk = MpAccs / in_tiles, by priority encode
+                    // rather than a divide: in_tiles is small and a runtime
+                    // division on this path would be a new critical path for
+                    // no benefit. in_tiles > 8 falls back to one pixel, i.e.
+                    // exactly the unchunked behaviour.
+                    mp_px <= (in_tiles <= 32'd1) ? 32'd16 :
+                             (in_tiles <= 32'd2) ? 32'd8  :
+                             (in_tiles <= 32'd4) ? 32'd4  :
+                             (in_tiles <= 32'd8) ? 32'd2  : 32'd1;
                     state <= M_STR;
                 end
 
@@ -1167,12 +1195,29 @@ module domofon_cnn_engine #(
                 // blocking round trip each.
                 M_STR: begin
                     if (of_empty && !str_active && !rd_stream_start) begin
+                        // Short final chunk when the row does not divide.
+                        automatic logic [31:0] px =
+                            (mp_ox + mp_px <= d_out_w) ? mp_px : (d_out_w - mp_ox);
                         rd_stream_start <= 1'b1;
                         rd_stream_addr  <= mp_src_base_r
                                            + (mp_row ? mp_row_stride : 32'd0);
-                        rd_stream_len   <= 12'(in_tiles << 1);
+                        // Narrow on purpose: px <= 16 and in_tiles <= 8, so this
+                        // is a 5x4 multiply, not the 32x32 the operands' declared
+                        // widths would infer. A wide multiply here would be a new
+                        // critical path for numbers that never exceed 128.
+                        rd_stream_len   <= 12'((px[4:0] * in_tiles[3:0]) << 1);
+                        mp_words        <= 12'((px[4:0] * in_tiles[3:0]) << 1);
+                        mp_chunk <= px;
+                        // Source advance for the WHOLE chunk, not one pixel: the
+                        // push loop walks mp_ox across the chunk without touching
+                        // the source, so the base has to jump the full width when
+                        // the chunk ends. Narrow multiply again (px <= 16,
+                        // tile32 <= 256).
+                        mp_cstride <= 32'((px[4:0] * mp_tile32[8:0]) << 1);
                         mp_i <= '0;
                         mp_t <= '0;
+                        mp_c <= 1'b0;
+                        mp_base <= '0;
                         state <= M_ACC;
                     end
                 end
@@ -1181,22 +1226,38 @@ module domofon_cnn_engine #(
                 // i mod in_tiles: the stream walks (col0,t0..tN-1) then
                 // (col1,t0..tN-1). The first in_tiles words of the FIRST row
                 // initialise their accumulator; everything after maxes into it.
+                // Responses arrive in issue order, so the stream walks
+                // (pixel 0, col 0, tiles), (pixel 0, col 1, tiles),
+                // (pixel 1, col 0, tiles)... The accumulator index is
+                // mp_base + mp_t, with mp_base carried by addition rather than
+                // a multiply. The first column of the FIRST row initialises;
+                // everything after maxes in.
                 M_ACC: begin
                     if (rd_done) begin
-                        if (!mp_row && mp_i < 12'(in_tiles))
-                            mp_accs[mp_t[2:0]] <= rd_data;
+                        if (!mp_row && !mp_c)
+                            mp_accs[(mp_base + mp_t) & 32'hf] <= rd_data;
                         else
-                            mp_accs[mp_t[2:0]] <= max_i8x32(mp_accs[mp_t[2:0]],
-                                                            rd_data);
-                        if (mp_t + 32'd1 < in_tiles) mp_t <= mp_t + 32'd1;
-                        else                         mp_t <= '0;
-                        if (mp_i + 12'd1 == 12'(in_tiles << 1)) begin
+                            mp_accs[(mp_base + mp_t) & 32'hf] <=
+                                max_i8x32(mp_accs[(mp_base + mp_t) & 32'hf], rd_data);
+
+                        if (mp_t + 32'd1 < in_tiles) begin
+                            mp_t <= mp_t + 32'd1;
+                        end else begin
+                            mp_t <= '0;
+                            mp_c <= ~mp_c;
+                            if (mp_c) mp_base <= mp_base + in_tiles;
+                        end
+
+                        if (mp_i + 12'd1 == mp_words) begin
                             if (!mp_row) begin
                                 mp_row <= 1'b1;
                                 state  <= M_STR;
                             end else begin
-                                mp_row <= 1'b0;
-                                state  <= M_PUSH;
+                                mp_row   <= 1'b0;
+                                mp_ct    <= '0;
+                                mp_wr    <= '0;
+                                mp_pdone <= '0;
+                                state    <= M_PUSH;
                             end
                         end else begin
                             mp_i <= mp_i + 12'd1;
@@ -1212,15 +1273,25 @@ module domofon_cnn_engine #(
                         // is therefore the whole window width, 2*tile32, where
                         // the per-tile version reached the same place as
                         // (in_tiles-1)*32 + tile32 + 32.
+                        // Push order is (pixel 0, tiles), (pixel 1, tiles)...
+                        // which is exactly the accumulator layout, so the read
+                        // index is a plain counter -- no multiply, no modulo.
+                        mp_wr <= mp_wr + 32'd1;
                         if (mp_ct + 32'd1 < in_tiles) begin
                             mp_ct <= mp_ct + 32'd1;
                             state <= M_PUSH;
                         end else begin
                             mp_ct <= '0;
-                            if (mp_ox + 32'd1 < d_out_w) begin
+                            if (mp_pdone + 32'd1 < mp_chunk) begin
+                                // still inside the chunk: next pixel's tiles
+                                // are already in the array
+                                mp_pdone <= mp_pdone + 32'd1;
+                                mp_ox    <= mp_ox + 32'd1;
+                                state    <= M_PUSH;
+                            end else if (mp_ox + 32'd1 < d_out_w) begin
                                 mp_ox <= mp_ox + 32'd1;
-                                mp_src_col    <= mp_src_col + (mp_tile32 << 1);
-                                mp_src_base_r <= mp_src_base_r + (mp_tile32 << 1);
+                                mp_src_col    <= mp_src_col + mp_cstride;
+                                mp_src_base_r <= mp_src_base_r + mp_cstride;
                                 state <= M_STR;
                             end else begin
                                 mp_ox <= '0;
