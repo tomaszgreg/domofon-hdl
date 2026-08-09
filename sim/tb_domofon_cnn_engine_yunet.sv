@@ -135,6 +135,38 @@ module tb_domofon_cnn_engine_yunet;
         desc_field = mem[addr>>5][(addr%32)*8 +: 32];
     endfunction
 
+    // dump_layer writes what the engine actually left in memory for one layer,
+    // so the disagreement can be taken apart offline instead of through
+    // whatever histogram happened to be compiled in. A $display loop cannot
+    // answer "is this shifted, transposed, or arithmetically wrong"; numpy can.
+    task automatic dump_layer(input int li, input string outname);
+        int fd, addr, len, out_c, out_h, out_w, dst_sel, dst_off, cpad;
+        logic [31:0] base;
+        out_c   = desc_field(li, 4);
+        out_h   = desc_field(li, 5);
+        out_w   = desc_field(li, 6);
+        dst_sel = desc_field(li, 11);
+        dst_off = desc_field(li, 14);
+        cpad    = ((out_c + 31) / 32) * 32;
+        case (dst_sel)
+            0: base = BUF_A;
+            1: base = BUF_B;
+            2: base = BUF_IN;
+            default: base = BUF_OUT;
+        endcase
+        base = base + dst_off;
+        len  = out_h * out_w * cpad;
+        fd = $fopen(outname, "wb");
+        if (fd == 0) begin
+            $display("UWAGA: nie moge zapisac %s", outname);
+            return;
+        end
+        for (addr = 0; addr < len; addr++)
+            $fwrite(fd, "%c", mem[(base + addr) >> 5][((base+addr) % 32)*8 +: 8]);
+        $fclose(fd);
+        $display("zrzut L%0d -> %s (%0d bajtow, base=%08x)", li, outname, len, base);
+    endtask
+
     task automatic check_layer(input int li);
         int fd, addr, mismatches, kind, out_c, out_h, out_w, dst_sel, dst_off, cpad;
         logic [7:0] gbyte, got;
@@ -178,6 +210,28 @@ module tb_domofon_cnn_engine_yunet;
                 if ((addr % cpad) < 32) ch_bad[addr % cpad]++;
             end
             addr++;
+        end
+        // Where the mismatches sit, not just how many. A fault that is
+        // arithmetic looks like a scatter; one that is addressing or geometry
+        // puts whole rows or a periodic stripe out, and the two want completely
+        // different investigations. Layer 0 only -- it is the one whose input
+        // is now proven byte-perfect, so it is where the answer is cleanest.
+        if (mismatches > 0 && li == 0) begin
+            int row_bad [16];
+            int rows, per_row;
+            rows = out_h; per_row = out_w * cpad;
+            for (int r = 0; r < 16; r++) row_bad[r] = 0;
+            fd = $fopen(fname, "rb");
+            addr = 0;
+            while ($fread(gbyte, fd) == 1) begin
+                got = mem[(base + addr) >> 5][((base+addr) % 32)*8 +: 8];
+                if (got !== gbyte) row_bad[(addr/per_row)*16/rows]++;
+                addr++;
+            end
+            $fclose(fd);
+            $write("  L00 zle bajty w 16 pasmach wierszy (gora->dol):");
+            for (int r = 0; r < 16; r++) $write(" %0d", row_bad[r]);
+            $display("");
         end
         if (mismatches > 0 && (li == 37 || li == 38)) begin
             $write("  bledy wg kanalu L%02d:", li);
@@ -326,6 +380,8 @@ module tb_domofon_cnn_engine_yunet;
         end
 
         repeat (5) @(posedge clk);
+
+        dump_layer(0, "engine_layer00.bin");
 
         // every layer is checkable: the compiler's allocator gives each
         // tensor its own offset, so nothing gets overwritten
