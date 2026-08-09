@@ -227,7 +227,14 @@ module domofon_cnn_engine #(
     logic [11:0]  mp_words;          // words in the current chunk's stream
     logic [31:0]  mp_t;              // tile the current response belongs to
     logic         mp_c;              // which of the window's two columns
-    logic [31:0]  mp_base;           // mp_p * in_tiles, kept by adding
+    logic [31:0]  mp_base;           // first accumulator of the current pixel
+    // Plain REGISTER used as the array index, never an expression. Indexing
+    // mp_accs[(mp_base + mp_t) & 4'hf] cost 2,036 ALMs (86% -> 90%) because
+    // arithmetic in the index blocks RAM inference and Quartus builds the
+    // array out of registers plus per-lane muxes instead -- the same trap
+    // recorded for the Hough accumulator. Carrying the index by addition into
+    // its own register keeps the array a memory.
+    logic [31:0]  mp_idx;
     logic [31:0]  mp_px;             // pixels per chunk for this layer
     logic [31:0]  mp_chunk;          // pixels in the CURRENT chunk (tail may be short)
     logic [31:0]  mp_cstride;        // source bytes the whole chunk covers
@@ -1218,6 +1225,7 @@ module domofon_cnn_engine #(
                         mp_t <= '0;
                         mp_c <= 1'b0;
                         mp_base <= '0;
+                        mp_idx  <= '0;
                         state <= M_ACC;
                     end
                 end
@@ -1235,17 +1243,24 @@ module domofon_cnn_engine #(
                 M_ACC: begin
                     if (rd_done) begin
                         if (!mp_row && !mp_c)
-                            mp_accs[(mp_base + mp_t) & 32'hf] <= rd_data;
+                            mp_accs[mp_idx[3:0]] <= rd_data;
                         else
-                            mp_accs[(mp_base + mp_t) & 32'hf] <=
-                                max_i8x32(mp_accs[(mp_base + mp_t) & 32'hf], rd_data);
+                            mp_accs[mp_idx[3:0]] <=
+                                max_i8x32(mp_accs[mp_idx[3:0]], rd_data);
 
                         if (mp_t + 32'd1 < in_tiles) begin
-                            mp_t <= mp_t + 32'd1;
+                            mp_t   <= mp_t + 32'd1;
+                            mp_idx <= mp_idx + 32'd1;
                         end else begin
                             mp_t <= '0;
                             mp_c <= ~mp_c;
-                            if (mp_c) mp_base <= mp_base + in_tiles;
+                            if (!mp_c) begin
+                                // second column of the same pixel: same tiles
+                                mp_idx <= mp_base;
+                            end else begin
+                                mp_base <= mp_base + in_tiles;
+                                mp_idx  <= mp_base + in_tiles;
+                            end
                         end
 
                         if (mp_i + 12'd1 == mp_words) begin
