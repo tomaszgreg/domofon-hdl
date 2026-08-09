@@ -20,10 +20,22 @@
 //       --h 384 --w 640 --calib build/yunet/calib/*.png
 // then run from build/yunet so the .bin files resolve.
 //
-// The input is fed already im2col-expanded (input_im2col.bin): the engine's
-// own expander is hardcoded to SFace's 112x112 (XP_W/XP_H), so YuNet cannot
-// use it until that is parameterised. Production must not ship this way --
-// expanded is 7.9MB per frame against 0.7MB compact.
+// Default: COMPACT input (compact_yunet.bin) at XP_SRC_OFF with cfg_bufin's low
+// bit set, so the engine's own expander builds the patches -- what production
+// does. +IM2COL feeds the pre-expanded tensor with the expander off instead.
+//
+// The two are equivalent and that is checked, not assumed: compact_yunet.bin
+// expanded by yunet_compile.py's own formula reproduces input_im2col.bin byte
+// for byte. So the input form is NOT why this bench fails, which was the
+// standing explanation for a while and was wrong -- both modes give the same
+// 43 of 61 layers. Do not spend another night on the input.
+//
+// It failed 61/61 clean at hdl 7758bf5 (2026-08-04). The goldens and blob in
+// build/yunet were regenerated 2026-08-06 08:46, i.e. AFTER that, and two
+// engine commits landed after the regeneration (0ed9093, ec2d43c). Bisect
+// there. Do NOT regenerate the goldens to make this pass: they come from
+// yunet_compile.py's numpy reference, independent of the engine, which is the
+// only reason this bench can catch an engine bug at all.
 
 `timescale 1ns/1ps
 `default_nettype none
@@ -76,6 +88,8 @@ module tb_domofon_cnn_engine_yunet;
     localparam logic [31:0] BUF_B     = 32'h0300_0000;   // unused by YuNet
     localparam logic [31:0] BUF_IN    = 32'h0200_0000;
     localparam logic [31:0] BUF_OUT   = 32'h0380_0000;
+    // Must equal XP_SRC_OFF in domofon_cnn_engine.sv.
+    localparam logic [31:0] XP_SRC_OFF_TB = 32'h0020_0000;
 
     logic [255:0] mem [0:MEM_WORDS-1];
 
@@ -178,6 +192,46 @@ module tb_domofon_cnn_engine_yunet;
         errors += mismatches;
     endtask
 
+    // The engine's own xp_done, so the expansion can be judged on its own.
+    // +define+NO_XP_DONE for engine revisions predating the parameterised
+    // expander -- those have no such signal, and bisecting across that point
+    // otherwise fails at elaboration rather than telling you anything.
+`ifdef NO_XP_DONE
+    wire dut_xp_done = 1'b0;
+`else
+    wire dut_xp_done = dut.xp_done;
+`endif
+    bit  use_compact;
+
+    // check_expansion compares what the fabric expander wrote at BUF_IN against
+    // input_im2col.bin, which scripts/yunet_compile.py produced from the same
+    // image. Verified separately in Python: compact_yunet.bin expands to that
+    // file byte for byte, so the two input forms are provably equivalent and a
+    // disagreement here is the expander, not the data.
+    task automatic check_expansion();
+        int fd, addr, bad;
+        logic [7:0] gbyte, got;
+        fd = $fopen("input_im2col.bin", "rb");
+        if (fd == 0) begin
+            $display("UWAGA: brak input_im2col.bin, pomijam kontrole ekspansji");
+            return;
+        end
+        addr = 0; bad = 0;
+        while ($fread(gbyte, fd) == 1) begin
+            got = mem[(BUF_IN + addr) >> 5][((BUF_IN+addr) % 32)*8 +: 8];
+            if (got !== gbyte) begin
+                if (bad < 6)
+                    $display("EKSPANSJA bajt %0d: got=%0d want=%0d",
+                             addr, $signed(got), $signed(gbyte));
+                bad++;
+            end
+            addr++;
+        end
+        $fclose(fd);
+        if (bad == 0) $display("EKSPANSJA OK: %0d bajtow zgodnych", addr);
+        else          $display("EKSPANSJA ZLE: %0d z %0d bajtow", bad, addr);
+    endtask
+
     initial begin
         int fd, addr, n_layers;
         logic [7:0] byte_v;
@@ -185,7 +239,16 @@ module tb_domofon_cnn_engine_yunet;
         start = 1'b0;
         cfg_blob_base = BLOB_BASE;
         cfg_bufa = BUF_A; cfg_bufb = BUF_B;
-        cfg_bufin = BUF_IN; cfg_bufout = BUF_OUT;
+        // +IM2COL feeds the pre-expanded tensor with the expander off, which is
+        // how this bench ran before the expander was parameterised. Kept as a
+        // switch rather than an edit so one compiled binary can bisect both
+        // ways -- the two inputs are provably equivalent (compact_yunet.bin
+        // expands to input_im2col.bin byte for byte, checked in Python), so any
+        // difference between the modes is the expander and nothing else.
+        use_compact = !$test$plusargs("IM2COL");
+        // bit 0: expand from the compact image at XP_SRC_OFF, as production does
+        cfg_bufin = use_compact ? (BUF_IN | 32'd1) : BUF_IN;
+        cfg_bufout = BUF_OUT;
 
         for (int i = 0; i < MEM_WORDS; i++) mem[i] = '0;
 
@@ -199,19 +262,49 @@ module tb_domofon_cnn_engine_yunet;
         $fclose(fd);
         $display("blob: %0d bajtow", addr);
 
-        fd = $fopen("input_im2col.bin", "rb");
-        if (fd == 0) begin $display("ERROR: brak input_im2col.bin"); $finish; end
-        addr = 0;
-        while ($fread(byte_v, fd) == 1) begin
-            mem[(BUF_IN + addr) >> 5][((BUF_IN+addr) % 32)*8 +: 8] = byte_v;
-            addr++;
+        // XP_SRC_OFF in domofon_cnn_engine.sv, and CNNCompactOff on the host
+        // side. The expander writes its output at BUF_IN and reads its source
+        // from BUF_IN+2MB, so the two do not overlap -- 1.97MB expanded against
+        // a source that starts at 2MB.
+        if (use_compact) begin
+            fd = $fopen("compact_yunet.bin", "rb");
+            if (fd == 0) begin $display("ERROR: brak compact_yunet.bin"); $finish; end
+            addr = 0;
+            while ($fread(byte_v, fd) == 1) begin
+                mem[(BUF_IN + XP_SRC_OFF_TB + addr) >> 5]
+                   [((BUF_IN + XP_SRC_OFF_TB + addr) % 32)*8 +: 8] = byte_v;
+                addr++;
+            end
+            $fclose(fd);
+            $display("wejscie compact: %0d bajtow (ekspansja w silniku)", addr);
+        end else begin
+            fd = $fopen("input_im2col.bin", "rb");
+            if (fd == 0) begin $display("ERROR: brak input_im2col.bin"); $finish; end
+            addr = 0;
+            while ($fread(byte_v, fd) == 1) begin
+                mem[(BUF_IN + addr) >> 5][((BUF_IN+addr) % 32)*8 +: 8] = byte_v;
+                addr++;
+            end
+            $fclose(fd);
+            $display("wejscie im2col: %0d bajtow (ekspansja wylaczona)", addr);
         end
-        $fclose(fd);
-        $display("wejscie im2col: %0d bajtow", addr);
 
         n_layers = mem[(BLOB_BASE+8)>>5][((BLOB_BASE+8)%32)*8 +: 32];
         $display("n_layers = %0d, wersja = %0d", n_layers,
                  mem[(BLOB_BASE+4)>>5][((BLOB_BASE+4)%32)*8 +: 32]);
+
+        // Check the EXPANSION before the first layer consumes it. Without this
+        // split, a wrong layer 0 says only "something upstream is wrong" and
+        // the input, the expander and the conv are all still suspects.
+        if (use_compact) begin
+            fork
+                begin
+                    wait (dut_xp_done === 1'b1);
+                    @(posedge clk);
+                    check_expansion();
+                end
+            join_none
+        end
 
         @(posedge rst_n);
         repeat (3) @(posedge clk);

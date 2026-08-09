@@ -946,7 +946,16 @@ module domofon_cnn_engine #(
                 // L00 reads bufin, so every expanded write must have landed
                 // (B responses included) before the blob starts
                 X_DRAIN: begin
-                    if (of_empty && !req_valid && mem_wr_idle) begin
+                    // !xp_push matters and is not redundant with of_empty.
+                    // xp_push is a one-cycle pulse and of_wr only increments on
+                    // the NEXT edge, so on the sweep's final pixel the FSM
+                    // arrives here in the same cycle the last push is still in
+                    // flight -- of_empty reads true, the drain declares itself
+                    // finished, and that word never reaches memory. Measured
+                    // against yunet_compile.py's reference: exactly 27 bytes
+                    // wrong, the 9 taps x 3 channels of the very last output
+                    // pixel, every other byte of 1,966,080 correct.
+                    if (of_empty && !xp_push && !req_valid && mem_wr_idle) begin
                         xp_done <= 1'b1;
                         rd_req  <= 1'b1;
                         rd_addr <= cfg_blob_base;
