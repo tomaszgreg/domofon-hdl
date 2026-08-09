@@ -827,7 +827,6 @@ module domofon_cnn_engine #(
     logic [31:0] in_cpad8;       // block stride in bytes = in_cpad << 3
     logic [31:0] blk_src_base;   // byte addr of current pixel block's row 0
     logic [31:0] pix_src_base;   // byte addr of current pixel's tile 0
-    logic [31:0] act_row;        // SRAM word base for current pixel = pix*in_tiles
     // pixel counts (not byte addresses) -- narrowed from 32 to 24 bits
     // (comfortably covers any realistic image/feature-map size, up to
     // 16M pixels) since feed_pix+1>=dw_npix's comparison, gating
@@ -839,7 +838,20 @@ module domofon_cnn_engine #(
     // narrowed for the same reason as feed_pix/dw_npix above -- block
     // count, not a byte address, comfortably bounded well under 24 bits
     logic [23:0] blk, n_blocks;
-    logic [31:0] act_pix, act_tile;
+    // The whole pixel block's activations in ONE stream.
+    //
+    // P_ACT_STR used to issue in_tiles words per pixel and come back for the
+    // next -- np separate streams per block, each paying a full memory round
+    // trip and an of_empty wait. At in_tiles=1 that is a stream of ONE word,
+    // which pipelines nothing at all. Measured consequence: PW ran at 27.4
+    // MAC/cycle against the array's 256, i.e. 10.7%, and the array was idle
+    // waiting to be fed rather than short of multipliers.
+    //
+    // Consecutive pixels are in_cpad = in_tiles*32 bytes apart, so a block's
+    // np*in_tiles words are contiguous in memory AND land at consecutive
+    // act_mem addresses -- the write address collapses to a plain counter.
+    logic [31:0] act_i;              // word index within the block's stream
+    logic [31:0] act_words;          // np * in_tiles
     logic [31:0] woff, wbytes;
     logic [23:0] feed_pix;
     logic [31:0] np;             // pixels in current block
@@ -1513,9 +1525,6 @@ module domofon_cnn_engine #(
                     np <= (blk == n_blocks - 1 && (n_pix_total & (PixBlock - 1)) != 0)
                           ? (n_pix_total & (PixBlock - 1)) : PixBlock;
                     blk_base_pix <= blk << PixShift;
-                    act_pix <= '0;
-                    act_tile <= '0;
-                    act_row <= '0;
                     pix_src_base <= blk_src_base;         // incremental, no mult
                     state <= P_ACT_STR;
                 end
@@ -1524,30 +1533,24 @@ module domofon_cnn_engine #(
                 // finish between streams (write-priority discipline)
                 P_ACT_STR: begin
                     if (of_empty && !str_active && !rd_stream_start) begin
+                        // Narrow multiply on purpose: np <= PixBlock (32) and
+                        // in_tiles is the channel-tile count, so this is 6x7,
+                        // not the 32x32 the declared widths would infer.
                         rd_stream_start <= 1'b1;
                         rd_stream_addr  <= pix_src_base;
-                        rd_stream_len   <= 12'(in_tiles);
-                        act_tile <= '0;
+                        rd_stream_len   <= 12'(np[5:0] * in_tiles[6:0]);
+                        act_words       <= 32'(np[5:0] * in_tiles[6:0]);
+                        act_i <= '0;
                         state <= P_ACT_FEED;
                     end
                 end
                 P_ACT_FEED: begin
                     if (rd_done) begin
-                        pw_act_we <= 1'b1;
-                        pw_act_waddr <= 11'(act_row + act_tile);   // incremental
+                        pw_act_we    <= 1'b1;
+                        pw_act_waddr <= 11'(act_i);   // plain counter, no stride math
                         pw_act_wdata <= rd_data;
-                        if (act_tile + 1 >= in_tiles) begin
-                            if (act_pix + 1 >= np) begin
-                                state <= P_GO;
-                            end else begin
-                                act_pix <= act_pix + 32'd1;
-                                act_row <= act_row + in_tiles;         // += stride
-                                pix_src_base <= pix_src_base + in_cpad; // += stride
-                                state <= P_ACT_STR;
-                            end
-                        end else begin
-                            act_tile <= act_tile + 32'd1;
-                        end
+                        if (act_i + 32'd1 >= act_words) state <= P_GO;
+                        else                            act_i <= act_i + 32'd1;
                     end
                 end
                 P_GO: begin
