@@ -575,6 +575,16 @@ module domofon_cnn_engine #(
     logic        rd_stream_start;  // 1-cycle pulse from FSM
     logic [11:0] rd_stream_len;    // beats, 1..1568 (FC act load is the max)
     logic [31:0] rd_stream_addr;
+    // Beat-to-beat address step in 32-byte words, 1 = consecutive. Every
+    // caller but the DW pixel feed leaves it at 1 (defaulted alongside
+    // rd_stream_start), so "consecutive only" was a convention of this
+    // engine, not a property of the memory: each beat is an independent
+    // 32B request either way, and the port returns them in order whatever
+    // the addresses. Kept in 32B units so the increment stays an add on
+    // bits [31:5] -- the same shape as the old +32 constant, rather than a
+    // full-width variable add on a path that already sets clk_cnn.
+    logic [10:0] rd_stream_stride;
+    logic [10:0] str_stride_r;
     logic        str_active;
     logic [11:0] str_issue_cnt;
     logic [11:0] str_resp_cnt;
@@ -612,6 +622,7 @@ module domofon_cnn_engine #(
             if (rd_stream_start) begin
                 str_active    <= 1'b1;
                 str_len_r     <= rd_stream_len;
+                str_stride_r  <= rd_stream_stride;
                 str_issue_cnt <= '0;
                 str_resp_cnt  <= '0;
                 str_addr_next <= rd_stream_addr;
@@ -623,7 +634,7 @@ module domofon_cnn_engine #(
                 req_valid <= 1'b1;
                 req_write <= 1'b0;
                 req_addr  <= str_addr_next;
-                str_addr_next <= str_addr_next + 32'd32;
+                str_addr_next <= str_addr_next + {16'd0, str_stride_r, 5'd0};
                 str_issue_cnt <= str_issue_cnt + 12'd1;
             end
             if (!str_active && !rd_stream_start && (!req_valid || req_ready)) begin
@@ -662,6 +673,10 @@ module domofon_cnn_engine #(
         R_SETUP, R_RD, R_PUSH, // resize nearest 2x (kind 4)
         A_SETUP, A_STR0, A_FILL0, A_STR1, A_FILL1, A_PUSH, // element-wise add (kind 5)
         P_W_REPLAY,   // weights served from the on-chip cache
+        // buffered expander row load -- appended here rather than next to
+        // X_LOAD_RD so the existing state numbers (and the bench histogram
+        // that names them) do not all shift
+        X_LOAD_FILL, X_LOAD_UNP0,
 
         S_NEXT, S_DONE
     } state_e;
@@ -698,10 +713,16 @@ module domofon_cnn_engine #(
     // (1024ch, in_cpad 1024) by 0.23ms. Gating on in_cpad < 512 keeps the
     // win where the stride is small and takes the single-beat path back
     // where over-fetching costs more than it saves.
+    //
+    // 2026-08-10: the strided feed streams now, so the hint moves to the
+    // states that issue those beats. The gate is unchanged -- in_tiles == 1
+    // (consecutive) satisfies in_tiles < 16 too, so those layers keep the
+    // hint they had.
     always_comb begin
         case (state)
-            D_FEED_RD, D_FEED_PUSH: req_seq_hint = (in_tiles < 32'd16);
-            default:                req_seq_hint = 1'b1;
+            D_FEED_STR, D_FEED_FILL, D_FEED_DRAIN:
+                     req_seq_hint = (in_tiles < 32'd16);
+            default: req_seq_hint = 1'b1;
         endcase
     end
 
@@ -768,6 +789,21 @@ module domofon_cnn_engine #(
     logic [6:0]  xp_beat;
     logic [2:0]  xp_unp;
     logic [255:0] xp_beat_data;
+    // Row beats arrive by stream now. X_LOAD_RD used to issue ONE read per
+    // beat and wait for it: 46,080 round trips per expansion (3 source rows
+    // x 80 beats x 192 output rows), 8.8ms of pure memory latency on the
+    // board and only 4% of the run against a 1-cycle memory model. The
+    // unpack is 8 cycles per beat and cannot accept a beat every cycle, so
+    // -- exactly like the DW feed -- a buffer sits between the stream and it.
+    localparam int XpChunk = 32;
+    logic [255:0] xpbuf [XpChunk];
+    // 6 bits, not 32: these only ever address XpChunk=32 entries, and a
+    // 32-bit counter whose "+1 >= n" compare resolves in the same cycle put
+    // the carry chain dwb_i[1]->dwb_i[4] on clk_cnn's critical path (setup
+    // slack 0.037ns, Fmax 198.33 -> 181.23MHz against a 180MHz PLL). Same
+    // defect class as the four in cnn-engine wide-arithmetic notes.
+    logic [5:0]   xpb_i;         // plain register index, never an expression
+    logic [5:0]   xpb_n;         // beats in this chunk
     logic [31:0] rowpix0 [XP_MAX_W];
     logic [31:0] rowpix1 [XP_MAX_W];
     logic [31:0] rowpix2 [XP_MAX_W];
@@ -872,8 +908,8 @@ module domofon_cnn_engine #(
     // in 16 of its 26 layers. The strided in_tiles > 1 case keeps D_FEED_RD.
     localparam int DwChunk = 32;
     logic [255:0] dwbuf [DwChunk];
-    logic [31:0]  dwb_i;         // plain register index
-    logic [31:0]  dwb_n;         // words in this chunk
+    logic [5:0]   dwb_i;         // plain register index -- 6 bits, see xpb_i
+    logic [5:0]   dwb_n;         // words in this chunk
     // narrowed for the same reason as feed_pix/dw_npix above -- block
     // count, not a byte address, comfortably bounded well under 24 bits
     logic [23:0] blk, n_blocks;
@@ -913,6 +949,7 @@ module domofon_cnn_engine #(
             dw_par_we <= 1'b0;
             collect_reset <= 1'b0;
             rd_stream_start <= 1'b0;
+            rd_stream_stride <= 11'd1;
             xp_push <= 1'b0;
             layer <= '0;
             dw_tile_tog <= 1'b0;
@@ -925,6 +962,9 @@ module domofon_cnn_engine #(
             dw_par_we <= 1'b0;
             collect_reset <= 1'b0;
             rd_stream_start <= 1'b0;
+            // consecutive unless the launching state says otherwise, so
+            // every caller that predates the stride keeps its behaviour
+            rd_stream_stride <= 11'd1;
             xp_push <= 1'b0;      // 1-cycle push pulse into the output FIFO
             // stream-fed w ports are 1-cycle pulses now (the *_STR states
             // only launch a stream when the sink is guaranteed ready for
@@ -957,31 +997,53 @@ module domofon_cnn_engine #(
                 // total, hidden behind the write drain) and removes the
                 // slot-rotation and boundary bookkeeping entirely.
                 X_LOAD_RD: begin
-                    if (!rd_req) begin
-                        if (!xp_row_inb) begin
-                            xp_rowok[xp_slot] <= 1'b0;
-                            xp_beat <= '0;
-                            if (xp_slot == 2'd2) begin
-                                xp_slot <= '0;
-                                xp_x    <= '0;
-                                state   <= X_SWEEP_A;
-                            end else begin
-                                xp_slot <= xp_slot + 2'd1;
-                            end
+                    if (!xp_row_inb) begin
+                        xp_rowok[xp_slot] <= 1'b0;
+                        xp_beat <= '0;
+                        if (xp_slot == 2'd2) begin
+                            xp_slot <= '0;
+                            xp_x    <= '0;
+                            state   <= X_SWEEP_A;
                         end else begin
-                            xp_rowok[xp_slot] <= 1'b1;
-                            rd_addr <= (xp_slot == 2'd0 ? xp_row0_addr - xp_row_bytes :
-                                        xp_slot == 2'd1 ? xp_row0_addr :
-                                                          xp_row0_addr + xp_row_bytes)
-                                       + {20'd0, xp_beat, 5'd0};
-                            rd_req  <= 1'b1;
+                            xp_slot <= xp_slot + 2'd1;
                         end
-                    end else if (rd_done) begin
-                        rd_req       <= 1'b0;
-                        xp_beat_data <= rd_data;
-                        xp_unp       <= '0;
-                        state        <= X_LOAD_UNP;
+                    end else if (of_empty && !str_active && !rd_stream_start
+                                 && !rd_req && !rd_inflight) begin
+                        automatic logic [31:0] n =
+                            (32'(xp_beat) + XpChunk <= 32'(xp_rowbeats))
+                                ? 32'(XpChunk) : (32'(xp_rowbeats) - 32'(xp_beat));
+                        xp_rowok[xp_slot] <= 1'b1;
+                        rd_stream_start <= 1'b1;
+                        rd_stream_addr  <= (xp_slot == 2'd0 ? xp_row0_addr - xp_row_bytes :
+                                            xp_slot == 2'd1 ? xp_row0_addr :
+                                                              xp_row0_addr + xp_row_bytes)
+                                           + {20'd0, xp_beat, 5'd0};
+                        rd_stream_len   <= 12'(n);
+                        xpb_n <= 6'(n);
+                        xpb_i <= '0;
+                        state <= X_LOAD_FILL;
                     end
+                end
+                X_LOAD_FILL: begin
+                    if (rd_done) begin
+                        xpbuf[xpb_i[4:0]] <= rd_data;
+                        if (xpb_i + 6'd1 >= 6'(xpb_n)) begin
+                            xpb_i <= '0;
+                            state <= X_LOAD_UNP0;
+                        end else begin
+                            xpb_i <= xpb_i + 6'd1;
+                        end
+                    end
+                end
+                // present one buffered beat to the unpacker. Its own cycle
+                // rather than folded into the unpack's last step, because
+                // that would need xpbuf[xpb_i + 1] -- an array index as an
+                // expression, which is what cost 2,095 ALMs and 15 MHz the
+                // last time it appeared in this file.
+                X_LOAD_UNP0: begin
+                    xp_beat_data <= xpbuf[xpb_i[4:0]];
+                    xp_unp       <= '0;
+                    state        <= X_LOAD_UNP;
                 end
                 // one beat = 8 pixels; the row arrays are single-write-port
                 // so they go in one per cycle
@@ -1000,7 +1062,14 @@ module domofon_cnn_engine #(
                             end
                         end else begin
                             xp_beat <= xp_beat + 7'd1;
-                            state   <= X_LOAD_RD;
+                            // next beat from the buffer if this chunk still
+                            // holds one, otherwise fetch the next chunk
+                            if (xpb_i + 6'd1 >= 6'(xpb_n)) begin
+                                state <= X_LOAD_RD;
+                            end else begin
+                                xpb_i <= xpb_i + 6'd1;
+                                state <= X_LOAD_UNP0;
+                            end
                         end
                     end
                 end
@@ -1753,12 +1822,14 @@ module domofon_cnn_engine #(
                             feed_pix <= '0;
                             feed_addr <= cur_src_base + cur_tile * 32; // cur_tile<<5
                             rd_addr <= cur_src_base + cur_tile * 32;
-                            if (in_cpad == 32'd32) begin
-                                state <= D_FEED_STR;      // consecutive: stream it
-                            end else begin
-                                rd_req <= 1'b1;
-                                state <= D_FEED_RD;       // strided: one at a time
-                            end
+                            // Every DW layer streams now. The strided case
+                            // used to fall back to one read per pixel, which
+                            // measured 4% of the run against a 1-cycle
+                            // memory model and 11.7ms on the board -- 60,943
+                            // full round trips laid end to end. The stream
+                            // engine carries the stride itself, so there is
+                            // no over-fetch and no second code path.
+                            state <= D_FEED_STR;
                         end
                     end
                 end
@@ -1790,10 +1861,12 @@ module domofon_cnn_engine #(
                         automatic logic [31:0] n =
                             (32'(feed_pix) + DwChunk <= 32'(dw_npix))
                                 ? 32'(DwChunk) : (32'(dw_npix) - 32'(feed_pix));
-                        rd_stream_start <= 1'b1;
-                        rd_stream_addr  <= feed_addr;
-                        rd_stream_len   <= 12'(n);
-                        dwb_n <= n;
+                        rd_stream_start  <= 1'b1;
+                        rd_stream_addr   <= feed_addr;
+                        rd_stream_len    <= 12'(n);
+                        // pixels sit in_cpad = in_tiles*32 bytes apart
+                        rd_stream_stride <= in_tiles[10:0];
+                        dwb_n <= 6'(n);
                         dwb_i <= '0;
                         state <= D_FEED_FILL;
                     end
@@ -1801,11 +1874,11 @@ module domofon_cnn_engine #(
                 D_FEED_FILL: begin
                     if (rd_done) begin
                         dwbuf[dwb_i[4:0]] <= rd_data;
-                        if (dwb_i + 32'd1 >= dwb_n) begin
+                        if (dwb_i + 6'd1 >= 6'(dwb_n)) begin
                             dwb_i <= '0;
                             state <= D_FEED_DRAIN;
                         end else begin
-                            dwb_i <= dwb_i + 32'd1;
+                            dwb_i <= dwb_i + 6'd1;
                         end
                     end
                 end
@@ -1820,8 +1893,8 @@ module domofon_cnn_engine #(
                             state <= D_WAIT;
                         end else begin
                             feed_pix <= feed_pix + 24'd1;
-                            if (dwb_i + 32'd1 >= dwb_n) state <= D_FEED_STR;
-                            else                        dwb_i <= dwb_i + 32'd1;
+                            if (dwb_i + 6'd1 >= 6'(dwb_n)) state <= D_FEED_STR;
+                            else                        dwb_i <= dwb_i + 6'd1;
                         end
                     end
                 end

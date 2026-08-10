@@ -101,28 +101,47 @@ module tb_domofon_cnn_engine_yunet;
     assign req_ready = 1'b1;
     assign mem_wr_idle = 1'b1;
 
-    logic        read_pending;
-    logic [31:0] read_addr_reg;
+    // Read latency, +RDLAT=n (default 2 = the original single-outstanding
+    // model, bit-for-bit). Above 2 the model becomes a PIPELINE: a read
+    // issued at T answers at T+n, and n reads can be in flight, which is
+    // what LPDDR4B behind the AXI port actually looks like. The original
+    // model could not see latency being hidden at all -- the maxpool rework
+    // measured 2.5% here against 82.7% on the board -- so anything that
+    // overlaps requests with work is invisible to it at RDLAT=2.
+    // Responses stay strictly in order, which the engine's stream contract
+    // (str_issue_cnt/str_resp_cnt) already assumes.
+    localparam int MaxLat = 64;
+    int          rd_lat;
+    initial begin
+        rd_lat = 2;
+        void'($value$plusargs("RDLAT=%d", rd_lat));
+        if (rd_lat < 2 || rd_lat > MaxLat)
+            $fatal(1, "RDLAT musi byc w 2..%0d", MaxLat);
+    end
+
+    logic         rp_v [MaxLat];
+    logic [255:0] rp_d [MaxLat];
 
     always @(posedge clk) begin
         if (!rst_n) begin
             resp_valid   <= 1'b0;
-            read_pending <= 1'b0;
+            for (int i = 0; i < MaxLat; i++) rp_v[i] <= 1'b0;
         end else begin
-            resp_valid <= 1'b0;
-            if (read_pending) begin
-                resp_data    <= mem[read_addr_reg >> 5];
-                resp_valid   <= 1'b1;
-                read_pending <= 1'b0;
+            for (int i = MaxLat - 1; i > 0; i--) begin
+                rp_v[i] <= rp_v[i-1];
+                rp_d[i] <= rp_d[i-1];
             end
+            rp_v[0]    <= 1'b0;
+            resp_valid <= rp_v[rd_lat-2];
+            resp_data  <= rp_d[rd_lat-2];
             if (req_valid && req_ready) begin
                 if (req_write) begin
                     for (int b = 0; b < 32; b++)
                         if (req_wstrb[b])
                             mem[req_addr >> 5][b*8 +: 8] <= req_wdata[b*8 +: 8];
                 end else begin
-                    read_addr_reg <= req_addr;
-                    read_pending  <= 1'b1;
+                    rp_d[0] <= mem[req_addr >> 5];
+                    rp_v[0] <= 1'b1;
                 end
             end
         end
@@ -266,6 +285,64 @@ module tb_domofon_cnn_engine_yunet;
             $display("L%02d kind=%0d %0dx%0dx%0d: %0d z %0d bajtow ZLE",
                       li, kind, out_c, out_h, out_w, mismatches, addr);
         errors += mismatches;
+    endtask
+
+    // Cycles per FSM state, so "where does the block's time go" is answered by
+    // counting rather than by reading the state machine and guessing. The
+    // memory model here serves a read in one cycle, so this shows the FSM's
+    // STRUCTURAL cost -- compute, drain, handshake -- with memory latency
+    // removed. Subtracting it from the hardware total is what isolates the
+    // memory share.
+    int unsigned st_cyc [64];
+    always @(posedge clk) if (rst_n && busy) st_cyc[dut.state]++;
+
+    // The same histogram one level down, for each core's OWN state machine.
+    // The engine-level view says only "waiting for the core"; these say what
+    // the core was doing while it waited. Counted only while the core is out
+    // of S_IDLE, so an idle core does not swamp its own histogram.
+    int unsigned pw_cyc [8];
+    int unsigned dw_cyc [16];
+    always @(posedge clk) if (rst_n && dut.u_pw.state != 0) pw_cyc[dut.u_pw.state]++;
+    always @(posedge clk) if (rst_n && dut.u_dw.state != 0) dw_cyc[dut.u_dw.state]++;
+
+    task automatic dump_cores();
+        string pn [8];
+        string dn [16];
+        int unsigned tot;
+        pn[1]="S_RUN"; pn[2]="S_FLUSH"; pn[3]="S_DRAIN"; pn[4]="S_WAIT"; pn[5]="S_DONE";
+        dn[1]="S_WEIGHTS"; dn[2]="S_PRIME"; dn[3]="S_ROW_LOAD";
+        dn[4]="S_ADDR_SETUP"; dn[5]="S_COL_READ"; dn[6]="S_COL_WAIT"; dn[7]="S_DONE";
+        tot = 0;
+        for (int i = 0; i < 8; i++) tot += pw_cyc[i];
+        $display("\nrdzen PW wg stanu (razem %0d):", tot);
+        for (int i = 1; i < 8; i++)
+            if (pw_cyc[i] > 0)
+                $display("  %-14s %9d  %5.1f%%", pn[i], pw_cyc[i], 100.0*pw_cyc[i]/tot);
+        tot = 0;
+        for (int i = 0; i < 16; i++) tot += dw_cyc[i];
+        $display("\nrdzen DW wg stanu (razem %0d):", tot);
+        for (int i = 1; i < 16; i++)
+            if (dw_cyc[i] > 0)
+                $display("  %-14s %9d  %5.1f%%", dn[i], dw_cyc[i], 100.0*dw_cyc[i]/tot);
+    endtask
+
+    task automatic dump_states();
+        string nm [64];
+        int unsigned tot;
+        nm[18]="P_BLK"; nm[19]="P_ACT_STR"; nm[20]="P_ACT_FEED"; nm[21]="P_GO";
+        nm[22]="P_W_STR"; nm[23]="P_W_FEED"; nm[24]="P_WAIT";
+        nm[25]="D_TILE"; nm[26]="D_PAR_RD"; nm[27]="D_PAR_W"; nm[28]="D_GO";
+        nm[29]="D_W_STR"; nm[30]="D_W_FEED"; nm[31]="D_FEED_RD";
+        nm[32]="D_FEED_PUSH"; nm[33]="D_WAIT"; nm[34]="D_FEED_STR";
+        nm[35]="D_FEED_FILL"; nm[36]="D_FEED_DRAIN"; nm[50]="P_W_REPLAY";
+        tot = 0;
+        for (int i = 0; i < 64; i++) tot += st_cyc[i];
+        $display("\ncykle wg stanu (razem %0d):", tot);
+        for (int i = 0; i < 64; i++)
+            if (st_cyc[i] > tot/200)
+                $display("  stan %0d %-14s %9d  %5.1f%%", i,
+                         (nm[i] == "") ? "" : nm[i], st_cyc[i],
+                         100.0*st_cyc[i]/tot);
     endtask
 
     // The engine's own xp_done, so the expansion can be judged on its own.
@@ -439,6 +516,8 @@ module tb_domofon_cnn_engine_yunet;
         // The last layer, which no one overwrote. Everything before it was
         // already checked as it was produced -- see the monitor above.
         check_layer(n_layers - 1);
+        dump_states();
+        dump_cores();
 
         $display("sprawdzono %0d z %0d warstw, bledow: %0d",
                   layers_checked, n_layers, errors);
