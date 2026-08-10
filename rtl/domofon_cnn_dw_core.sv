@@ -72,7 +72,11 @@ module domofon_cnn_dw_core #(
 );
 
     // taps: [channel][tap] int8 -- UNCHANGED from v1
-    logic signed [7:0] taps [32][9];
+    // taps packed per kernel position: taps_p[k][ch*8 +: 8] is channel ch's
+    // tap k. Packed rather than [32][9] so the lane feed can take a whole
+    // channel group as one 64-bit slice -- see the group-slice comment
+    // below. Nothing else reads it, and the loader writes the same bytes.
+    logic [255:0] taps_p [9];
     logic [3:0] w_row;
 
     logic [96:0] par_mem [32];
@@ -269,19 +273,41 @@ module domofon_cnn_dw_core #(
     logic [7:0] lane_acc_final;
 
     // group-sliced activation bytes, registered once per (g_cnt,gr_cnt)
-    // issue rather than combined combinationally with the lane's multiply
+    // issue rather than combined combinationally with the lane's multiply.
+    //
+    // AREA (2026-08-10): the lane index is `ch = {g_cnt, l[2:0]}`, so the 8
+    // lanes read 8 CONSECUTIVE bytes starting at g_cnt*8. Written per lane,
+    // that reads as eight independent byte selects out of a 256-bit word,
+    // each also muxed by win_rd and gr_cnt -- and Quartus built it that
+    // way: g_cnt[0]/g_cnt[1] came out of the fit at 964 and 902 ALMs with
+    // fanout 774 apiece, the largest single entries on the device.
+    //
+    // Selecting the 64-bit GROUP slice once and cutting it with constant
+    // indices is the same function with one 4:1 mux instead of eight 32:1
+    // ones. Same cycle, same values -- the bench proves that bit for bit.
+    // `taps` is mirrored packed for the identical reason: the read index is
+    // the same {g_cnt, l} pair, so the group's 8 weights are one slice too.
+    logic [63:0] grp_a0, grp_a1, grp_a2, grp_w0, grp_w1, grp_w2;
+    always_comb begin
+        grp_a0 = row_word[win_rd][gr_cnt][0][{4'd0, g_cnt} * 64 +: 64];
+        grp_a1 = row_word[win_rd][gr_cnt][1][{4'd0, g_cnt} * 64 +: 64];
+        grp_a2 = row_word[win_rd][gr_cnt][2][{4'd0, g_cnt} * 64 +: 64];
+        grp_w0 = taps_p[{2'd0, gr_cnt} * 3 + 0][{4'd0, g_cnt} * 64 +: 64];
+        grp_w1 = taps_p[{2'd0, gr_cnt} * 3 + 1][{4'd0, g_cnt} * 64 +: 64];
+        grp_w2 = taps_p[{2'd0, gr_cnt} * 3 + 2][{4'd0, g_cnt} * 64 +: 64];
+    end
+
     always_ff @(posedge clk) begin
         lane_valid <= (cstate == C_RUN);
         lane_first <= (cstate == C_RUN) && (gr_cnt == 2'd0);
         lane_last  <= (cstate == C_RUN) && (gr_cnt == 2'd2);
         for (int l = 0; l < 8; l++) begin
-            automatic int unsigned ch = {g_cnt, l[2:0]}; // 0..31
-            lane_a0[l] <= signed'(row_word[win_rd][gr_cnt][0][ch*8 +: 8]);
-            lane_a1[l] <= signed'(row_word[win_rd][gr_cnt][1][ch*8 +: 8]);
-            lane_a2[l] <= signed'(row_word[win_rd][gr_cnt][2][ch*8 +: 8]);
-            lane_w0[l] <= taps[ch][gr_cnt*3 + 0];
-            lane_w1[l] <= taps[ch][gr_cnt*3 + 1];
-            lane_w2[l] <= taps[ch][gr_cnt*3 + 2];
+            lane_a0[l] <= signed'(grp_a0[l*8 +: 8]);
+            lane_a1[l] <= signed'(grp_a1[l*8 +: 8]);
+            lane_a2[l] <= signed'(grp_a2[l*8 +: 8]);
+            lane_w0[l] <= signed'(grp_w0[l*8 +: 8]);
+            lane_w1[l] <= signed'(grp_w1[l*8 +: 8]);
+            lane_w2[l] <= signed'(grp_w2[l*8 +: 8]);
             lane_oob[l] <= {row_word_oob[win_rd][gr_cnt][2], row_word_oob[win_rd][gr_cnt][1], row_word_oob[win_rd][gr_cnt][0]};
         end
     end
@@ -642,8 +668,8 @@ module domofon_cnn_dw_core #(
                     if (w_valid) begin
                         for (int half = 0; half < 2; half++)
                             for (int t = 0; t < 9; t++)
-                                taps[{w_row, half[0]}][t]
-                                    <= signed'(w_data[half*128 + t*8 +: 8]);
+                                taps_p[t][{w_row, half[0]} * 8 +: 8]
+                                    <= w_data[half*128 + t*8 +: 8];
                         if (w_row == 4'd15) begin
                             w_row <= '0;
                             state <= S_PRIME;

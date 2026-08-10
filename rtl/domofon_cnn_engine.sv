@@ -1353,8 +1353,15 @@ module domofon_cnn_engine #(
                         // is a 5x4 multiply, not the 32x32 the operands' declared
                         // widths would infer. A wide multiply here would be a new
                         // critical path for numbers that never exceed 128.
-                        rd_stream_len   <= 12'((px[4:0] * in_tiles[3:0]) << 1);
-                        mp_words        <= 12'((px[4:0] * in_tiles[3:0]) << 1);
+                        // 7 bits, not 4. Measured maxima across both blobs:
+                        // in_tiles reaches 1568 (SFace's FC) and oc_tiles 64,
+                        // so every slice here is sized from the data, not from
+                        // an assumption about how big a tile count "should"
+                        // get. Maxpool is YuNet-only and sits at in_tiles=2,
+                        // so 7 bits is 60x its worst case and still narrow
+                        // enough to keep the multiply cheap.
+                        rd_stream_len   <= 12'((px[4:0] * in_tiles[6:0]) << 1);
+                        mp_words        <= 12'((px[4:0] * in_tiles[6:0]) << 1);
                         mp_chunk <= px;
                         // Source advance for the WHOLE chunk, not one pixel: the
                         // push loop walks mp_ox across the chunk without touching
@@ -1651,8 +1658,20 @@ module domofon_cnn_engine #(
                         // not the 32x32 the declared widths would infer.
                         rd_stream_start <= 1'b1;
                         rd_stream_addr  <= pix_src_base;
-                        rd_stream_len   <= 12'(np[5:0] * in_tiles[6:0]);
-                        act_words       <= 32'(np[5:0] * in_tiles[6:0]);
+                        // in_tiles is 12 bits, NOT 7. The first version of
+                        // this sliced it to [6:0] with a comment asserting it
+                        // was "the channel-tile count" and therefore small.
+                        // True for YuNet, where it never exceeds 32 -- but
+                        // SFace's FC flattens 7x7x1024 into ONE pixel of 1568
+                        // tiles (pw_core's own port says so: "cfg_in_tiles //
+                        // in_c_pad / 32 (FC: 1568)"). 1568 & 7'h7F == 32, so
+                        // the engine loaded 32 activation words instead of
+                        // 1568, left 1536 act_mem entries unwritten, and the
+                        // FC output came out X in simulation and garbage on
+                        // the board -- face recognition matched nobody for a
+                        // day. np stays 6 bits: it is bounded by PixBlock.
+                        rd_stream_len   <= 12'(np[5:0] * in_tiles[11:0]);
+                        act_words       <= 32'(np[5:0] * in_tiles[11:0]);
                         act_i <= '0;
                         state <= P_ACT_FEED;
                     end
@@ -1678,8 +1697,14 @@ module domofon_cnn_engine #(
                     // computed in the same cycle -- and cost clk_cnn 205 -> 181
                     // MHz against a 180 target. The comment on wbytes warns
                     // about exactly that chain.
-                    wc_len     <= 32'((oc_tiles[7:0] * in_tiles[7:0]) << 4);
-                    wcache_fit <= 32'((oc_tiles[7:0] * in_tiles[7:0]) << 4)
+                    // in_tiles[7:0] truncated SFace's FC (1568 -> 32) and
+                    // made wc_len 4096 instead of 200,704. wcache_fit came
+                    // out right anyway -- both values exceed 128 -- so this
+                    // never bit, but it was the same wrong assumption that
+                    // did break the activation stream. Sized from the data:
+                    // oc_tiles <= 64 (7 b), in_tiles <= 1568 (11 b).
+                    wc_len     <= 32'((oc_tiles[6:0] * in_tiles[11:0]) << 4);
+                    wcache_fit <= 32'((oc_tiles[6:0] * in_tiles[11:0]) << 4)
                                   <= 32'(WCacheWords);
                     // oc_tiles*in_tiles*512 from the REGISTERED tile counts
                     // (not the dv_icp mult output) so it isn't a mult->mult chain
