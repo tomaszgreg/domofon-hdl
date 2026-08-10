@@ -657,6 +657,7 @@ module domofon_cnn_engine #(
         P_BLK, P_ACT_STR, P_ACT_FEED, P_GO, P_W_STR, P_W_FEED, P_WAIT,
         D_TILE, D_PAR_RD, D_PAR_W, D_GO, D_W_STR, D_W_FEED,
         D_FEED_RD, D_FEED_PUSH, D_WAIT,
+        D_FEED_STR, D_FEED_FILL, D_FEED_DRAIN,  // buffered feed, in_tiles==1
         M_SETUP, M_STR, M_ACC, M_PUSH, // maxpool 2x2/2 (format v2, kind 3)
         R_SETUP, R_RD, R_PUSH, // resize nearest 2x (kind 4)
         A_SETUP, A_STR0, A_FILL0, A_STR1, A_FILL1, A_PUSH, // element-wise add (kind 5)
@@ -859,6 +860,20 @@ module domofon_cnn_engine #(
     // pathology was eliminated (DSP_BLOCK_BALANCING_IMPLEMENTATION LE).
     logic [23:0] dw_npix;        // d_in_h*d_in_w (dw feed pixel count)
     logic [31:0] feed_addr;      // byte addr of current dw feed pixel
+    // Buffered DW feed. D_FEED_RD issues one read per pixel and waits for it,
+    // measured at 23-28 cycles per read across every DW layer -- the memory
+    // round trip, not the work. The core's a_ready is NOT held high (it drops
+    // between rows), so the stream engine cannot write into it directly: the
+    // sink has to accept every beat unconditionally. Hence a buffer, filled by
+    // one stream and drained at the core's own pace.
+    //
+    // Only for in_tiles == 1, where feed_addr advances by in_cpad = 32 and the
+    // pixels are therefore consecutive. That is 16.66ms of DW's 26.08ms (64%),
+    // in 16 of its 26 layers. The strided in_tiles > 1 case keeps D_FEED_RD.
+    localparam int DwChunk = 32;
+    logic [255:0] dwbuf [DwChunk];
+    logic [31:0]  dwb_i;         // plain register index
+    logic [31:0]  dwb_n;         // words in this chunk
     // narrowed for the same reason as feed_pix/dw_npix above -- block
     // count, not a byte address, comfortably bounded well under 24 bits
     logic [23:0] blk, n_blocks;
@@ -1738,8 +1753,12 @@ module domofon_cnn_engine #(
                             feed_pix <= '0;
                             feed_addr <= cur_src_base + cur_tile * 32; // cur_tile<<5
                             rd_addr <= cur_src_base + cur_tile * 32;
-                            rd_req <= 1'b1;
-                            state <= D_FEED_RD;
+                            if (in_cpad == 32'd32) begin
+                                state <= D_FEED_STR;      // consecutive: stream it
+                            end else begin
+                                rd_req <= 1'b1;
+                                state <= D_FEED_RD;       // strided: one at a time
+                            end
                         end
                     end
                 end
@@ -1762,6 +1781,47 @@ module domofon_cnn_engine #(
                             rd_addr <= feed_addr + in_cpad;
                             rd_req <= 1'b1;
                             state <= D_FEED_RD;
+                        end
+                    end
+                end
+                // ---- buffered feed: one stream fills, the core drains ----
+                D_FEED_STR: begin
+                    if (of_empty && !str_active && !rd_stream_start) begin
+                        automatic logic [31:0] n =
+                            (32'(feed_pix) + DwChunk <= 32'(dw_npix))
+                                ? 32'(DwChunk) : (32'(dw_npix) - 32'(feed_pix));
+                        rd_stream_start <= 1'b1;
+                        rd_stream_addr  <= feed_addr;
+                        rd_stream_len   <= 12'(n);
+                        dwb_n <= n;
+                        dwb_i <= '0;
+                        state <= D_FEED_FILL;
+                    end
+                end
+                D_FEED_FILL: begin
+                    if (rd_done) begin
+                        dwbuf[dwb_i[4:0]] <= rd_data;
+                        if (dwb_i + 32'd1 >= dwb_n) begin
+                            dwb_i <= '0;
+                            state <= D_FEED_DRAIN;
+                        end else begin
+                            dwb_i <= dwb_i + 32'd1;
+                        end
+                    end
+                end
+                D_FEED_DRAIN: begin
+                    if (!dw_a_valid) begin
+                        dw_a_data  <= dwbuf[dwb_i[4:0]];
+                        dw_a_valid <= 1'b1;
+                    end else if (dw_a_ready) begin
+                        dw_a_valid <= 1'b0;
+                        feed_addr  <= feed_addr + in_cpad;
+                        if (feed_pix + 24'd1 >= dw_npix) begin
+                            state <= D_WAIT;
+                        end else begin
+                            feed_pix <= feed_pix + 24'd1;
+                            if (dwb_i + 32'd1 >= dwb_n) state <= D_FEED_STR;
+                            else                        dwb_i <= dwb_i + 32'd1;
                         end
                     end
                 end
