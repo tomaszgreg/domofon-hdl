@@ -122,6 +122,47 @@ module tb_domofon_cnn_engine_yunet;
     logic         rp_v [MaxLat];
     logic [255:0] rp_d [MaxLat];
 
+    // Exact DDR traffic. The analytic count from the blob has to guess at
+    // weight-cache hits and parameter reads; this counts what the port
+    // actually sees. Every accepted request moves one 32-byte word.
+    int unsigned n_rd, n_wr;
+    always @(posedge clk) if (rst_n && req_valid && req_ready) begin
+        if (req_write) n_wr++; else n_rd++;
+    end
+
+    // Per-layer traffic and structural cycles, attributed by status_layer.
+    // The point is a regression the board can actually falsify: 61 layers
+    // with different read/write mixes against 61 measured times, instead of
+    // one free parameter fitted to one number.
+    // Also counts direction TURNAROUNDS -- a read accepted after a write or
+    // vice versa -- which is the quantity the DRAM-turnaround hypothesis
+    // says should carry the cost.
+    int unsigned l_rd [64], l_wr [64], l_cyc [64], l_turn [64];
+    logic        last_was_write;
+    logic        had_req;
+    always @(posedge clk) if (rst_n && busy) begin
+        l_cyc[status_layer]++;
+        if (req_valid && req_ready) begin
+            if (req_write) l_wr[status_layer]++; else l_rd[status_layer]++;
+            if (had_req && (req_write != last_was_write))
+                l_turn[status_layer]++;
+            last_was_write <= req_write;
+            had_req        <= 1'b1;
+        end
+    end
+
+    task automatic dump_layer_traffic();
+        $display("\nna warstwe: nr cykle odczyty zapisy zwroty");
+        for (int i = 0; i < 64; i++)
+            if (l_cyc[i] > 0)
+                $display("WARSTWA %0d %0d %0d %0d %0d",
+                         i, l_cyc[i], l_rd[i], l_wr[i], l_turn[i]);
+    endtask
+    task automatic dump_traffic();
+        $display("\nruch DDR: odczyty %0d slow (%0d B), zapisy %0d slow (%0d B), razem %0d B",
+                 n_rd, n_rd*32, n_wr, n_wr*32, (n_rd+n_wr)*32);
+    endtask
+
     always @(posedge clk) begin
         if (!rst_n) begin
             resp_valid   <= 1'b0;
@@ -518,6 +559,8 @@ module tb_domofon_cnn_engine_yunet;
         check_layer(n_layers - 1);
         dump_states();
         dump_cores();
+        dump_traffic();
+        dump_layer_traffic();
 
         $display("sprawdzono %0d z %0d warstw, bledow: %0d",
                   layers_checked, n_layers, errors);
