@@ -282,21 +282,33 @@ module domofon_cnn_dw_core #(
     // row r = 0..2. g-outer/r-inner: each lane's single physical
     // accumulator must see all 3 rows for one group before g changes.
     // ------------------------------------------------------------------
-    logic [1:0] g_cnt, gr_cnt;   // gr_cnt is the kernel row within group g_cnt
+    // NLanes physical MAC lanes, time-multiplexed over the tile's 32
+    // channels: NGroups = 32/NLanes group steps, 3 kernel rows each, so the
+    // compute side costs NGroups*3 cycles per pixel-tile. At 8 lanes that is
+    // 12, which became the loop's binding constraint once the read phase
+    // went 9 cycles -> 3. At 16 it is 6.
+    localparam int NLanes   = 16;
+    localparam int NGroups  = 32 / NLanes;          // 2
+    localparam int GBits    = $clog2(NGroups);      // 1
+    localparam int LBits    = $clog2(NLanes);       // 4
+    localparam int GrpBits  = NLanes * 8;           // 128b activation slice
+
+    logic [GBits-1:0] g_cnt;
+    logic [1:0]       gr_cnt;   // kernel row within the group, always 0..2
     logic       lane_valid;
     logic       lane_first;
     logic       lane_last;
-    logic [2:0] lane_oob [8];
-    logic signed [7:0] lane_a0 [8], lane_a1 [8], lane_a2 [8];
-    logic signed [7:0] lane_w0 [8], lane_w1 [8], lane_w2 [8];
-    logic signed [31:0] lane_acc [8];
-    logic [7:0] lane_acc_valid;
-    logic [7:0] lane_acc_final;
+    logic [2:0] lane_oob [NLanes];
+    logic signed [7:0] lane_a0 [NLanes], lane_a1 [NLanes], lane_a2 [NLanes];
+    logic signed [7:0] lane_w0 [NLanes], lane_w1 [NLanes], lane_w2 [NLanes];
+    logic signed [31:0] lane_acc [NLanes];
+    logic [NLanes-1:0] lane_acc_valid;
+    logic [NLanes-1:0] lane_acc_final;
 
     // group-sliced activation bytes, registered once per (g_cnt,gr_cnt)
     // issue rather than combined combinationally with the lane's multiply.
     //
-    // AREA (2026-08-10): the lane index is `ch = {g_cnt, l[2:0]}`, so the 8
+    // AREA (2026-08-10): the lane index is `ch = {g_cnt, l}`, so the
     // lanes read 8 CONSECUTIVE bytes starting at g_cnt*8. Written per lane,
     // that reads as eight independent byte selects out of a 256-bit word,
     // each also muxed by win_rd and gr_cnt -- and Quartus built it that
@@ -308,21 +320,23 @@ module domofon_cnn_dw_core #(
     // ones. Same cycle, same values -- the bench proves that bit for bit.
     // `taps` is mirrored packed for the identical reason: the read index is
     // the same {g_cnt, l} pair, so the group's 8 weights are one slice too.
-    logic [63:0] grp_a0, grp_a1, grp_a2, grp_w0, grp_w1, grp_w2;
+    logic [GrpBits-1:0] grp_a0, grp_a1, grp_a2, grp_w0, grp_w1, grp_w2;
     always_comb begin
-        grp_a0 = row_word[win_rd][gr_cnt][0][{4'd0, g_cnt} * 64 +: 64];
-        grp_a1 = row_word[win_rd][gr_cnt][1][{4'd0, g_cnt} * 64 +: 64];
-        grp_a2 = row_word[win_rd][gr_cnt][2][{4'd0, g_cnt} * 64 +: 64];
-        grp_w0 = taps_p[{2'd0, gr_cnt} * 3 + 0][{4'd0, g_cnt} * 64 +: 64];
-        grp_w1 = taps_p[{2'd0, gr_cnt} * 3 + 1][{4'd0, g_cnt} * 64 +: 64];
-        grp_w2 = taps_p[{2'd0, gr_cnt} * 3 + 2][{4'd0, g_cnt} * 64 +: 64];
+        automatic int unsigned gsel = 32'(g_cnt) * GrpBits;
+        automatic int unsigned rsel = 32'(gr_cnt) * 3;
+        grp_a0 = row_word[win_rd][gr_cnt][0][gsel +: GrpBits];
+        grp_a1 = row_word[win_rd][gr_cnt][1][gsel +: GrpBits];
+        grp_a2 = row_word[win_rd][gr_cnt][2][gsel +: GrpBits];
+        grp_w0 = taps_p[rsel + 0][gsel +: GrpBits];
+        grp_w1 = taps_p[rsel + 1][gsel +: GrpBits];
+        grp_w2 = taps_p[rsel + 2][gsel +: GrpBits];
     end
 
     always_ff @(posedge clk) begin
         lane_valid <= (cstate == C_RUN);
         lane_first <= (cstate == C_RUN) && (gr_cnt == 2'd0);
         lane_last  <= (cstate == C_RUN) && (gr_cnt == 2'd2);
-        for (int l = 0; l < 8; l++) begin
+        for (int l = 0; l < NLanes; l++) begin
             lane_a0[l] <= signed'(grp_a0[l*8 +: 8]);
             lane_a1[l] <= signed'(grp_a1[l*8 +: 8]);
             lane_a2[l] <= signed'(grp_a2[l*8 +: 8]);
@@ -335,7 +349,7 @@ module domofon_cnn_dw_core #(
 
     genvar gl;
     generate
-        for (gl = 0; gl < 8; gl++) begin : g_lane
+        for (gl = 0; gl < NLanes; gl++) begin : g_lane
             domofon_cnn_dw_mac_lane u_lane (
                 .clk(clk),
                 .valid(lane_valid), .pixel_first(lane_first), .row_last(lane_last),
@@ -377,7 +391,7 @@ module domofon_cnn_dw_core #(
     logic       acc_rd_buf;      // buffer the drain is reading
     logic [9:0] acc_x [2], acc_y [2];
 
-    logic [1:0] g_done_d [5];
+    logic [GBits-1:0] g_done_d [5];
     logic       wbuf_d   [5];    // ktory bufor acc32 obowiazywal przy tym wydaniu
     always_ff @(posedge clk) begin
         g_done_d[0] <= g_cnt;
@@ -399,14 +413,14 @@ module domofon_cnn_dw_core #(
     // reason g_done_d itself does.
     logic signed [31:0] acc32 [2][32];
     always_ff @(posedge clk) begin
-        for (int l = 0; l < 8; l++)
+        for (int l = 0; l < NLanes; l++)
             if (lane_acc_final[l])
-                acc32[wbuf_d[4]][{g_done_d[4], l[2:0]}] <= lane_acc[l];
+                acc32[wbuf_d[4]][5'({g_done_d[4], LBits'(l)})] <= lane_acc[l];
     end
 
     // A pixel's accumulation is complete when the LAST channel group (3)
     // retires. That pulse hands the buffer to the drain FSM.
-    wire pixel_acc_done = lane_acc_final[0] && (g_done_d[4] == 2'd3);
+    wire pixel_acc_done = lane_acc_final[0] && (g_done_d[4] == GBits'(NGroups-1));
 
     // ------------------------------------------------------------------
     // shared requant drain. EXPERIMENT (2026-07-25): parallelized 1 -> 4
@@ -612,7 +626,7 @@ module domofon_cnn_dw_core #(
     // ------------------------------------------------------------------
     // compute FSM -- consumes filled windows, independent of the read side
     // ------------------------------------------------------------------
-    assign win_consume = (cstate == C_RUN) && (gr_cnt == 2'd2) && (g_cnt == 2'd3);
+    assign win_consume = (cstate == C_RUN) && (gr_cnt == 2'd2) && (g_cnt == GBits'(NGroups-1));
 
     always_ff @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
@@ -626,7 +640,27 @@ module domofon_cnn_dw_core #(
         end else begin
             unique case (cstate)
                 C_IDLE: begin
-                    if (win_full[win_rd]) begin
+                    // Hold the next pixel only when the buffer it is about
+                    // to write is the one the drain is still reading.
+                    //
+                    // acc32 is double-buffered on the assumption of a
+                    // "~25-cycle gap between retirements", which held while a
+                    // pixel-tile took 17 cycles and the drain 8. Doubling the
+                    // lanes took compute to 6 and the loop to 11, and the
+                    // assumption stopped holding: results were overwritten
+                    // before the drain read them. The corruption grew along
+                    // the image -- early rows mostly right, the last 98%
+                    // wrong -- which is what a drifting race looks like, and
+                    // is how it was told apart from a channel-mapping error.
+                    //
+                    // Blocking on drain_busy ALONE (the first version of this
+                    // guard) verified but cost more than the lane doubling
+                    // gained: 3,281,708 cycles against 3,197,900 at 8 lanes,
+                    // because it serialised compute behind every drain
+                    // instead of only behind a conflicting one.
+                    if (win_full[win_rd]
+                        && !(drain_busy    && (acc_rd_buf == acc_wr_buf))
+                        && !(drain_pending && (done_buf   == acc_wr_buf))) begin
                         g_cnt <= '0; gr_cnt <= '0;
                         cstate <= C_RUN;
                     end
@@ -634,11 +668,11 @@ module domofon_cnn_dw_core #(
                 C_RUN: begin
                     if (gr_cnt == 2'd2) begin
                         gr_cnt <= '0;
-                        if (g_cnt == 2'd3) begin
+                        if (g_cnt == GBits'(NGroups-1)) begin
                             win_rd <= ~win_rd;   // window released above
                             cstate <= C_IDLE;
                         end else begin
-                            g_cnt <= g_cnt + 2'd1;
+                            g_cnt <= g_cnt + GBits'(1);
                         end
                     end else begin
                         gr_cnt <= gr_cnt + 2'd1;

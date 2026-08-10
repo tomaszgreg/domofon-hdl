@@ -557,6 +557,14 @@ module tb_domofon_cnn_engine_yunet;
         // The last layer, which no one overwrote. Everything before it was
         // already checked as it was produced -- see the monitor above.
         check_layer(n_layers - 1);
+        // +DUMPL=<n> writes what the engine actually left in memory for one
+        // layer, so a disagreement can be taken apart in numpy instead of
+        // through whatever histogram happened to be compiled in.
+        begin
+            int dl_i;
+            if ($value$plusargs("DUMPL=%d", dl_i))
+                dump_layer(dl_i, $sformatf("dump_L%0d.bin", dl_i));
+        end
         dump_states();
         dump_cores();
         dump_traffic();
