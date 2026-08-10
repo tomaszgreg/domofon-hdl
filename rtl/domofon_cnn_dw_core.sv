@@ -176,33 +176,46 @@ module domofon_cnn_dw_core #(
     end
 
     // ------------------------------------------------------------------
-    // sequential 9-word read: r_cnt/c_cnt sweep the 3x3 address grid,
-    // selecting the precomputed (registered) rb_idx_row[r_cnt]/col_x[c_cnt]
-    // -- the select itself is registered (rd_addr_r) before addressing the
-    // RAM, rather than combining combinationally with the read the way
-    // v1's rb_idx/ix computation fed rowbuf_mem directly in one cycle.
+    // 3-cycle column sweep: c_cnt walks the three kernel columns and every
+    // cycle takes all three kernel ROWS at once (see rb_q0/1/2 below).
+    // col_x[] is precomputed and registered, so the address still gets its
+    // own stage before it reaches the RAM rather than being combined with
+    // the read the way v1's rb_idx/ix fed rowbuf_mem in one cycle.
     // ------------------------------------------------------------------
-    logic [1:0] r_cnt, c_cnt;
-    logic [1:0] rd_slot_r;
+    logic [1:0] c_cnt;
     logic [9:0] rd_col_r;
-    logic       rd_oob_r;
     logic       rd_valid_r;
-    // Read all three row arrays at the same column and mux the DATA, where
-    // the original muxed the ADDRESS. Timing is unchanged: the read is still
-    // combinational out of the array and lands in row_word one cycle later,
-    // so this stays a 2-stage pipeline. An earlier attempt registered the
-    // array output here instead, which added a third stage and made every
-    // layer read stale data.
-    wire [255:0] rb_q = (rd_slot_r == 2'd0) ? rowbuf0[rd_col_r] :
-                        (rd_slot_r == 2'd1) ? rowbuf1[rd_col_r] :
-                                              rowbuf2[rd_col_r];
+    // All three row buffers, read at the SAME column in the SAME cycle.
+    //
+    // The 3x3 window used to be swept one word at a time, 9 sequential
+    // reads, because rb_q muxed the DATA of one buffer per cycle. But the
+    // three kernel rows of a given column share the column address exactly
+    // -- they differ only in which buffer -- and rowbuf0/1/2 are three
+    // separate arrays with three independent read ports. So a column costs
+    // one cycle, not three, and the read phase goes 9 cycles to 3.
+    //
+    // Measured before this: the loop rate was 3.85 (row load) + max(14
+    // read, 12 compute) = 17.85 cycles per pixel-tile, reads winning by one
+    // cycle. With the read phase at 1+3+4 the compute side becomes the
+    // bound at 12, so this alone is worth ~2 cycles per pixel-tile; the
+    // rest needs the lane count doubled.
+    wire [255:0] rb_q0 = rowbuf0[rd_col_r];
+    wire [255:0] rb_q1 = rowbuf1[rd_col_r];
+    wire [255:0] rb_q2 = rowbuf2[rd_col_r];
 
+    // which buffer each kernel row wants, and its oob flag, carried
+    // alongside the address so stage 2 pairs them without re-reading the
+    // live counters
+    logic [1:0] slot_d [3];
+    logic [2:0] oob_d;
 
     always_ff @(posedge clk) begin
         rd_valid_r <= (state == S_COL_READ);
-        rd_slot_r  <= rb_idx_row[r_cnt];
         rd_col_r   <= col_x[c_cnt];
-        rd_oob_r   <= row_oob[r_cnt] || col_oob[c_cnt];
+        for (int r = 0; r < 3; r++) begin
+            slot_d[r] <= rb_idx_row[r];
+            oob_d[r]  <= row_oob[r] || col_oob[c_cnt];
+        end
     end
 
     // 2026-07-27: the 3x3 window is double-buffered so the read phase for
@@ -224,16 +237,24 @@ module domofon_cnn_dw_core #(
     logic         win_full [2];
     logic         win_wr, win_rd;
 
-    logic [1:0]   rd_r_d, rd_c_d;
+    logic [1:0]   rd_c_d;
     always_ff @(posedge clk) begin
-        rd_r_d <= r_cnt;
         rd_c_d <= c_cnt;
         if (rd_valid_r) begin
             // win_wr is stable here: it only flips at the end of S_COL_WAIT,
             // 3 cycles after the last S_COL_READ, while writes land 2 cycles
             // after their read cycle.
-            row_word[win_wr][rd_r_d][rd_c_d]     <= rb_q;
-            row_word_oob[win_wr][rd_r_d][rd_c_d] <= rd_oob_r;
+            // One column, all three kernel rows at once. The per-row select
+            // is a 3:1 over three registered words rather than the address
+            // mux it replaced -- rb_idx_row[] is always a rotation of
+            // {0,1,2} (three consecutive rows mod 3), so no row is ever
+            // dropped or duplicated.
+            for (int r = 0; r < 3; r++) begin
+                row_word[win_wr][r][rd_c_d] <=
+                    (slot_d[r] == 2'd0) ? rb_q0 :
+                    (slot_d[r] == 2'd1) ? rb_q1 : rb_q2;
+                row_word_oob[win_wr][r][rd_c_d] <= oob_d[r];
+            end
         end
     end
 
@@ -640,7 +661,7 @@ module domofon_cnn_dw_core #(
             cy <= '0;
             need_top_r <= '0;
             cx <= '0;
-            r_cnt <= '0; c_cnt <= '0;
+            c_cnt <= '0;
             win_wr <= 1'b0;   // MUST be reset: win_full[~win_wr] with an X
                               // index evaluates X and deadlocks S_COL_WAIT
             wait_cnt <= '0;   // dl/g_cnt/gr_cnt belong to the drain and
@@ -705,18 +726,16 @@ module domofon_cnn_dw_core #(
                 end
                 S_ADDR_SETUP: begin
                     // one cycle to let rb_idx_row/col_x/oob registers land
-                    r_cnt <= '0; c_cnt <= '0;
+                    c_cnt <= '0;
                     state <= S_COL_READ;
                 end
                 S_COL_READ: begin
+                    // three columns, one cycle each -- the kernel rows come
+                    // out together now, so r_cnt no longer walks here
                     if (c_cnt == 2'd2) begin
-                        c_cnt <= '0;
-                        if (r_cnt == 2'd2) begin
-                            wait_cnt <= '0;
-                            state <= S_COL_WAIT;
-                        end else begin
-                            r_cnt <= r_cnt + 2'd1;
-                        end
+                        c_cnt    <= '0;
+                        wait_cnt <= '0;
+                        state    <= S_COL_WAIT;
                     end else begin
                         c_cnt <= c_cnt + 2'd1;
                     end
