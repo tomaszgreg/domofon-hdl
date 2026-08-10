@@ -478,6 +478,22 @@ module domofon_cnn_top (
     lstate_e lstate;
     logic [31:0] pend_addr;        // captured word address for current op
     logic [2:0]  pend_lane;
+
+    // Read-side staging word, the mirror of stage_data/stage_base above.
+    //
+    // The loader answered every 32-bit read with its own 256-bit port
+    // transaction: one full memory round trip per FOUR BYTES. Measured on the
+    // board at 285ns per word -- 28 cycles of LPDDR4B latency, exposed in
+    // full, eight times per 32-byte line -- which is why reading YuNet's
+    // detection heads (645KB) took 46ms, about 14MB/s against the 0.67GB/s
+    // the engine itself sustains through the same port.
+    //
+    // A consecutive walk now costs one transaction per EIGHT words. Held only
+    // while nothing can have changed underneath: any loader write, a staged
+    // write flush, or the engine taking the port all drop it.
+    logic [255:0] rstage_data;
+    logic [31:0]  rstage_base;
+    logic         rstage_valid;
     logic        pend_store;       // a store waits for the flush write to finish
     logic [31:0] pend_data;
 
@@ -488,6 +504,7 @@ module domofon_cnn_top (
             ld_req_valid <= 1'b0;
             ld_req_write <= 1'b0;
             stage_dirty <= 1'b0;
+            rstage_valid <= 1'b0;
             stage_strb <= '0;
             cnn_words_count <= '0;
             cnn_mem_rack_seq <= 1'b0;
@@ -549,11 +566,19 @@ module domofon_cnn_top (
                         stage_strb <= '0;
                         lstate <= L_WRITE;
                     end else if (rseq_edge) begin
-                        ld_req_valid <= 1'b1;
-                        ld_req_write <= 1'b0;
-                        ld_req_addr  <= {cnn_mem_addr[31:5], 5'b0};
-                        pend_lane <= cnn_mem_addr[4:2];
-                        lstate <= L_READ;
+                        automatic logic [31:0] rbase = {cnn_mem_addr[31:5], 5'b0};
+                        if (rstage_valid && rbase == rstage_base) begin
+                            // already held: answer without touching memory
+                            cnn_mem_rdata    <= rstage_data[{cnn_mem_addr[4:2], 5'b0} +: 32];
+                            cnn_mem_rack_seq <= ~cnn_mem_rack_seq;
+                        end else begin
+                            ld_req_valid <= 1'b1;
+                            ld_req_write <= 1'b0;
+                            ld_req_addr  <= rbase;
+                            pend_addr <= rbase;
+                            pend_lane <= cnn_mem_addr[4:2];
+                            lstate <= L_READ;
+                        end
                     end
                 end
                 L_WRITE: begin
@@ -591,11 +616,22 @@ module domofon_cnn_top (
                     if (!eng_owns && port_resp_valid) begin
                         cnn_mem_rdata <= port_resp_data[{pend_lane, 5'b0} +: 32];
                         cnn_mem_rack_seq <= ~cnn_mem_rack_seq;
+                        // keep the whole line: the next seven words of a
+                        // consecutive walk come out of here
+                        rstage_data  <= port_resp_data;
+                        rstage_base  <= pend_addr;
+                        rstage_valid <= 1'b1;
                         lstate <= L_IDLE;
                     end
                 end
                 default: lstate <= L_IDLE;
             endcase
+
+            // Placed AFTER the case so invalidation always wins: a store
+            // landing in the same cycle a read response arrives must not
+            // leave a line that no longer matches memory. eng_owns covers
+            // the engine writing its layer outputs.
+            if (wseq_edge || eng_owns) rstage_valid <= 1'b0;
         end
     end
 
