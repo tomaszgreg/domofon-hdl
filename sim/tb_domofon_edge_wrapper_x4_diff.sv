@@ -108,6 +108,19 @@ module tb_domofon_edge_wrapper_x4_diff;
     end
   end
 
+  // Candidates as the VOTER sees them, counted at each DUT's voter input.
+  // hit_count counts emitted records, not candidates, so it cannot answer
+  // "did the same pixels arrive"; this can.
+  int a_cand, b_cand, b_produced;
+  always_ff @(posedge clk) begin
+    if (rst_n) begin
+      for (int l = 0; l < 4; l++)
+        if (dut_b.core_filter_valid[l] && dut_b.core_edge_flag[l]) b_produced++;
+      if (dut_a.core_filter_valid && dut_a.core_edge_flag) a_cand++;
+      if (dut_b.vote_valid) b_cand++;
+    end
+  end
+
   logic [7:0] img [0:H-1][0:W-1];
   int errors = 0;
 
@@ -156,6 +169,7 @@ module tb_domofon_edge_wrapper_x4_diff;
     int bad;
     a_bytes.delete(); b_bytes.delete();
     a_hough_n = 0; b_hough_n = 0;
+    a_cand = 0; b_cand = 0; b_produced = 0;
     make_frame(kind);
 
     fork
@@ -196,21 +210,22 @@ module tb_domofon_edge_wrapper_x4_diff;
       errors++;
     end
 
-    // The invariant is hits+dropped, not hits. The voter drops when its own
-    // FIFO fills, and the two wrappers present candidates at different
-    // densities -- x1 hands it an edge on any clock, x4 hands it at most one
-    // per clock out of the queue, which is gentler. Fewer drops on the x4
-    // side is a better result, not a different one; what must not change is
-    // how many candidates existed.
-    if ((a_hough_hits + a_hough_drop) !== (b_hough_hits + b_hough_drop) ||
-        b_q_drop != 0) begin
-      $display("BLAD [%s]: kandydaci %0d (%0d trafien + %0d odrzuconych) vs %0d (%0d + %0d), kolejka %0d",
-               label, a_hough_hits + a_hough_drop, a_hough_hits, a_hough_drop,
-               b_hough_hits + b_hough_drop, b_hough_hits, b_hough_drop, b_q_drop);
+    // hit_count counts records EMITTED by the voter, not candidates handed
+    // to it, so it cannot answer "did the same pixels arrive". Count them at
+    // the voter input instead, and separately count what the x4 core
+    // produced -- that separates "my queue duplicated something" from "the
+    // core produced something different".
+    $display("   kandydaci: x1 %0d | x4 wyprodukowane %0d, dostarczone %0d | odrzucenia votera %0d vs %0d, kolejka %0d",
+             a_cand, b_produced, b_cand, a_hough_drop, b_hough_drop, b_q_drop);
+    if (a_cand !== b_produced) begin
+      $display("BLAD [%s]: rdzen x4 wyprodukowal %0d kandydatow, x1 %0d",
+               label, b_produced, a_cand);
       errors++;
-    end else if (a_hough_hits !== b_hough_hits) begin
-      $display("UWAGA [%s]: te same %0d kandydatow, ale x1 zgubil %0d, x4 zgubil %0d",
-               label, a_hough_hits + a_hough_drop, a_hough_drop, b_hough_drop);
+    end
+    if (b_produced !== b_cand || b_q_drop != 0) begin
+      $display("BLAD [%s]: kolejka dostarczyla %0d z %0d (odrzucila %0d)",
+               label, b_cand, b_produced, b_q_drop);
+      errors++;
     end
 
     if (bad == 0 && errors == 0)
