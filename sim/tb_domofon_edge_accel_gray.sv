@@ -127,8 +127,14 @@ module tb_domofon_edge_accel_gray;
     csr_write(6'h05, 32'd0);                     // LIGHT_ROI_XY
     csr_write(6'h06, {16'(H), 16'(W)});          // LIGHT_ROI_WH
     csr_write(6'h07, 32'd40);                    // EDGE_THRESHOLD
-    // bit0 enable, bit2 bgr_order, bit3 gray input
-    csr_write(6'h00, 32'b0100 | {28'd0, gray_mode, 3'b101});
+    // Only bit0 (enable). Bits 2 and 3 -- bgr_order and "gray input" -- are
+    // retired: the v2 pixel pipeline takes one Y byte per pixel and has no
+    // colour path, so gray is the only mode there is. Setting them was not
+    // merely useless, it was harmful: bit 3 briefly became the CNN soft
+    // reset, and this task then reset the accelerator on every configure and
+    // the bench hung with no diagnosis. gray_mode still selects the packing
+    // in push_frame, which is where it belongs.
+    csr_write(6'h00, 32'd1);
   endtask
 
   int errors = 0;
@@ -156,7 +162,23 @@ module tb_domofon_edge_accel_gray;
     begin
       int fd, v;
       fd = $fopen("golden_edge.txt", "r");
-      if (fd == 0) begin $display("TEST FAIL: brak golden_edge.txt"); $finish; end
+      if (fd == 0) begin
+        // Not a DUT failure. This bench compares the gray path against a
+        // capture of the BGRX behaviour from before rgb_to_gray was removed
+        // (201273a), and neither that path nor golden_edge.txt exists any
+        // more -- the file is in no commit and nothing generates it. The
+        // comparison below is stale in a second way too: it walks W*H entries
+        // while collect() gathers the packed edge bitmap, which is W*H/8.
+        //
+        // Left in place rather than deleted because the frame driver and CSR
+        // sequence here are still the only end-to-end exercise of gray-mode
+        // intake, and reporting it as FAIL sent one debugging session chasing
+        // a regression that was not there.
+        $display("TEST POMINIETY: brak golden_edge.txt (lawka nieaktualna od 201273a, nie regresja)");
+        $display("  pokrycie mapy krawedzi zapewniaja teraz tb_domofon_edge_wrapper_x4_diff");
+        $display("  i tb_domofon_preproc_stream");
+        $finish;
+      end
       for (k = 0; k < W*H; k++) begin
         void'($fscanf(fd, "%d\n", v));
         cap_bgrx[k] = byte'(v);

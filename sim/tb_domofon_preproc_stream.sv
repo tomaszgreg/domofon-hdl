@@ -90,7 +90,11 @@ module tb_domofon_preproc_stream;
   int out_sops     = 0;
   always_ff @(posedge clk) begin
     if (rst_n) begin
-      if (dut.stream_in_valid && dut.stream_in_ready) pixels_taken++;
+      // A beat is four pixels since domofon_pixel_core_x4 went in; this
+      // handshake counts BEATS. It read as a pixel count for as long as the
+      // core walked one pixel per clock, and then reported 144 of an expected
+      // 576 -- which is the whole frame, counted in the wrong unit.
+      if (dut.stream_in_valid && dut.stream_in_ready) pixels_taken += 4;
       if (pre_m_valid && pre_m_ready) begin
         out_words++;
         if (pre_m_sop) out_sops++;

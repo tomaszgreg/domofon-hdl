@@ -68,10 +68,14 @@ module domofon_edge_accel_mm #(
   output logic        cnn_mem_rseq,
   output logic        cnn_mem_flush_seq,
   // Soft reset toward domofon_cnn_top, a level this module pulses. CONTROL
-  // bit 3 -- NOT bit 2, which used to mean BGR order. Old driver binaries
-  // still set bit 2, and since FPGA images and HPS bootloaders are now
-  // archived separately and paired freely (GHRD/scripts/fpgaimg.sh), an old
-  // driver against this bitstream is a combination that will happen.
+  // bit 8, and the low bits are all poisoned: bit 2 meant bgr_order, bit 3
+  // meant "gray input", and both are retired. It was on bit 3 for exactly
+  // one commit, until tb_domofon_edge_accel_gray hung -- its configure()
+  // still sets bit 3 for gray mode, so every configuration was silently
+  // resetting the accelerator. Images and bootloaders are archived
+  // separately and paired freely (GHRD/scripts/fpgaimg.sh), so a binary that
+  // predates the v2 pixel pipeline is a combination that will happen; bit 8
+  // was never assigned anything.
   output logic        cnn_soft_rst,
   input  logic        cnn_busy,
   input  logic        cnn_done,
@@ -895,7 +899,7 @@ module domofon_edge_accel_mm #(
             // Last, so it wins over the enable handling above: bit 3 is a
             // "put everything back to a known state" request and must not
             // depend on what else the same write happened to ask for.
-            if (avs_writedata[3]) begin
+            if (avs_writedata[8]) begin
               cnn_soft_rst     <= 1'b1;
               soft_rst_cnt     <= 5'd16;
               control_enable   <= 1'b0;
@@ -996,10 +1000,10 @@ module domofon_edge_accel_mm #(
     if (avs_read) begin
       unique case (avs_address)
         // bit 2 was bgr_order, dropped with the colour input path (v2)
-        // Bit 3 reads back the pulse while it is still asserted, so a bench
-        // can see the request was taken at all. Bit 2 reads 0: it is the
-        // retired BGR bit and stays retired.
-        ADDR_CONTROL: avs_readdata = {28'd0, cnn_soft_rst, 1'b0,
+        // Bit 8 reads back the pulse while it is still asserted, so a bench
+        // can see the request was taken at all. Bits 2 and 3 read 0: retired
+        // bgr_order and gray-input, and they stay retired.
+        ADDR_CONTROL: avs_readdata = {23'd0, cnn_soft_rst, 6'd0,
                                       control_irq_enable, control_enable};
         ADDR_STATUS: avs_readdata = {29'd0, status_error, status_done,
                                      status_busy};
