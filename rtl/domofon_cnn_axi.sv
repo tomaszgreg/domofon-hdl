@@ -42,6 +42,11 @@ module domofon_cnn_axi #(
     output logic         resp_valid,
     output logic [255:0] resp_data,
     output logic         wr_idle,
+    // rd_idle completes the pair: wr_idle alone says nothing about the read
+    // channel, and a soft reset that fires with a burst still owed beats
+    // would drop them on the floor. Both must be true before the reset FSM
+    // in domofon_cnn_top is allowed to pull the master down.
+    output wire          rd_idle,
 
     // AXI4 manager (matches emif_lpddr4b_s0_axi4 flat wiring)
     output logic [29:0]  m_axi_awaddr,
@@ -120,6 +125,8 @@ module domofon_cnn_axi #(
     logic         ar_busy;         // burst issued, beats pending
     logic         single_pending;  // non-seq single read awaiting data
     logic         first_pending;   // first beat of a fresh burst owed to engine
+    assign rd_idle = !ar_busy && !single_pending && !first_pending;
+
     wire          pf_nonempty = (pf_wr != pf_rd);
     wire          rd_hit = pf_nonempty && (req_raddr == pf_addr);
 

@@ -6,7 +6,7 @@ tabeli sa podane jako offsety bajtowe widziane przez software.
 
 | Offset | Nazwa | R/W | Opis |
 | --- | --- | --- | --- |
-| `0x00` | `CONTROL` | R/W | bit0 `enable`, bit1 `irq_enable`, bit2 `bgr_order` |
+| `0x00` | `CONTROL` | R/W | bit0 `enable`, bit1 `irq_enable`, bit2 nieuzywany (dawne `bgr_order`), bit3 `soft_reset` |
 | `0x04` | `STATUS` | R/W1C | bit0 `busy`, bit1 `done`, bit2 `error`; zapis `1` do bit1/bit2 czysci flagi |
 | `0x08` | `FRAME_SIZE` | R/W | `[15:0] width`, `[31:16] height` |
 | `0x0c` | `FACE_ROI_XY` | R/W | `[15:0] x`, `[31:16] y` |
@@ -47,6 +47,39 @@ Rejestry `SRC_ADDR_*`, `EDGE_ADDR_*`, `GRAY_ADDR_*` i stride sa czescia
 kontraktu software, ale aktualny RTL nie wykonuje jeszcze dostepow master do
 pamieci. W pierwszej integracji to mSGDMA czyta i zapisuje bufory, a wrapper
 dostaje/publikuje tylko strumienie.
+
+## `CONTROL` bit3 -- reset miekki
+
+Samokasujacy sie. Software zapisuje bit i nigdy go nie czysci -- to warunek
+uzytecznosci, bo wolajacym jest sciezka startowa, ktora z zalozenia nie wie,
+co zostawil po sobie poprzedni proces.
+
+Powod istnienia: serwer zabity w trakcie inferencji zostawial silnik CNN na
+zawsze w stanie `busy`, a nic w tym projekcie nie potrafilo go z niego wyjac
+-- plyta wymagala przeprogramowania przez JTAG. Dlatego `ResetFabric()` jest
+wolane z `Open()`, nie tylko z `Close()`: reset na wejsciu sprawia, ze sposob
+zakonczenia poprzedniego procesu przestaje miec znaczenie.
+
+Co dzieje sie w tkaninie, po kolei (`domofon_cnn_top`, automat `sr_state`):
+
+1. `SR_DRAIN` -- reset trafia najpierw wylacznie w domene `clk_cnn`, czyli
+   zatrzymuje silnik. Master AXI zostaje nietkniety i konczy to, co zaczal.
+2. Czekanie na `wr_idle && rd_idle`. Bursty sa jednobitowe, wiec wracaja w
+   dziesiatkach cykli; 4095 cykli `clk_axi` to zabezpieczenie, nie budzet.
+3. `SR_HOLD` -- dopiero teraz reset obejmuje takze domene `clk_axi`, przez
+   64 cykle, po czym obie domeny wracaja razem.
+
+Czego reset **nie** dotyka: synchronizatorow wejsciowych `clk_100 -> clk_axi`
+(`start_sync` i pokrewne). Wyzerowanie ich, gdy host trzyma bit sekwencji w
+gorze, przeladowuje rejestr przesuwny przy zwolnieniu i **wytwarza zbocze** --
+czyli start inferencji, o ktory nikt nie prosil, na przypadkowej konfiguracji.
+Z tego samego powodu obie strony kazdej pary toggle (w tym `domofon_cnn_mem_cdc`)
+resetuja sie razem albo wcale. Regresja na to: `sim/tb_domofon_cnn_soft_reset.sv`.
+
+Bit 3, a nie wolny bit 2, bo bit 2 oznaczal `bgr_order` w starszych buildach
+sterownika. Obrazy FPGA i bootloadery sa archiwizowane osobno i laczone
+dowolnie (`GHRD/scripts/fpgaimg.sh`), wiec stary binarny sterownik przeciwko
+temu bitstreamowi to kombinacja, ktora sie zdarzy.
 
 ## Obliczenia po stronie CPU
 

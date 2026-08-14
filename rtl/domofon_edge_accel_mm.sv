@@ -67,6 +67,12 @@ module domofon_edge_accel_mm #(
   output logic        cnn_mem_wseq,
   output logic        cnn_mem_rseq,
   output logic        cnn_mem_flush_seq,
+  // Soft reset toward domofon_cnn_top, a level this module pulses. CONTROL
+  // bit 3 -- NOT bit 2, which used to mean BGR order. Old driver binaries
+  // still set bit 2, and since FPGA images and HPS bootloaders are now
+  // archived separately and paired freely (GHRD/scripts/fpgaimg.sh), an old
+  // driver against this bitstream is a combination that will happen.
+  output logic        cnn_soft_rst,
   input  logic        cnn_busy,
   input  logic        cnn_done,
   input  logic [5:0]  cnn_layer,
@@ -359,6 +365,10 @@ module domofon_edge_accel_mm #(
 
   logic        control_enable;
   logic        control_irq_enable;
+  // Pulse width for cnn_soft_rst. domofon_cnn_top samples it with a 2FF
+  // synchroniser on clk_axi (310MHz) and needs a rising edge; one clk_100
+  // cycle is already 3.1 clk_axi cycles, so 16 is margin, not a requirement.
+  logic [4:0]  soft_rst_cnt;
   logic        status_busy;
   logic        status_done;
   logic        status_error;
@@ -801,6 +811,8 @@ module domofon_edge_accel_mm #(
     if (!rst_n) begin
       control_enable <= 1'b0;
       control_irq_enable <= 1'b0;
+      cnn_soft_rst <= 1'b0;
+      soft_rst_cnt <= 5'd0;
       status_busy <= 1'b0;
       status_done <= 1'b0;
       status_error <= 1'b0;
@@ -847,6 +859,14 @@ module domofon_edge_accel_mm #(
       cnn_dma_stride <= 32'd0;
       cnn_mem_flush_seq <= 1'b0;
     end else begin
+      // Self-clearing: the host writes the bit and never has to clear it,
+      // which is what makes it usable from a startup path that cannot know
+      // what the previous process left behind.
+      if (soft_rst_cnt != 5'd0) begin
+        soft_rst_cnt <= soft_rst_cnt - 5'd1;
+        if (soft_rst_cnt == 5'd1) cnn_soft_rst <= 1'b0;
+      end
+
       if (frame_start_accept) begin
         status_busy <= 1'b1;
         status_done <= 1'b0;
@@ -876,6 +896,19 @@ module domofon_edge_accel_mm #(
             end
             if (avs_writedata[0] && !config_valid) begin
               status_error <= 1'b1;
+            end
+            // Last, so it wins over the enable handling above: bit 3 is a
+            // "put everything back to a known state" request and must not
+            // depend on what else the same write happened to ask for.
+            if (avs_writedata[3]) begin
+              cnn_soft_rst     <= 1'b1;
+              soft_rst_cnt     <= 5'd16;
+              control_enable   <= 1'b0;
+              status_busy      <= 1'b0;
+              status_done      <= 1'b0;
+              status_error     <= 1'b0;
+              preproc_en_r     <= 1'b0;
+              cfg_hough_enable <= 1'b0;
             end
           end
           ADDR_STATUS: begin
@@ -968,8 +1001,11 @@ module domofon_edge_accel_mm #(
     if (avs_read) begin
       unique case (avs_address)
         // bit 2 was bgr_order, dropped with the colour input path (v2)
-        ADDR_CONTROL: avs_readdata = {30'd0, control_irq_enable,
-                                      control_enable};
+        // Bit 3 reads back the pulse while it is still asserted, so a bench
+        // can see the request was taken at all. Bit 2 reads 0: it is the
+        // retired BGR bit and stays retired.
+        ADDR_CONTROL: avs_readdata = {28'd0, cnn_soft_rst, 1'b0,
+                                      control_irq_enable, control_enable};
         ADDR_STATUS: avs_readdata = {29'd0, status_error, status_done,
                                      status_busy};
         ADDR_FRAME_SIZE: avs_readdata = {cfg_height, cfg_width};

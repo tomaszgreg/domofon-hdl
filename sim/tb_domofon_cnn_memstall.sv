@@ -69,6 +69,7 @@ module tb_domofon_cnn_memstall;
         .cnn_bufin(BUF_IN), .cnn_bufout(BUF_OUT),
         .cnn_mem_addr(32'd0), .cnn_mem_wdata(32'd0),
         .cnn_mem_wseq(1'b0), .cnn_mem_rseq(1'b0), .cnn_mem_flush_seq(1'b0),
+        .cnn_soft_rst(1'b0),
         .cnn_busy(busy), .cnn_done(done), .cnn_layer(layer),
         .cnn_mem_rdata(), .cnn_mem_rack_seq(), .cnn_words_count(words_count),
 

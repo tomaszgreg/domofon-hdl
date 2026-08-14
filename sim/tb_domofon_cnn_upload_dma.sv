@@ -50,6 +50,7 @@ module tb_domofon_cnn_upload_dma;
     .cnn_bufb(), .cnn_bufin(), .cnn_bufout(),
     .cnn_mem_addr(cnn_mem_addr), .cnn_mem_wdata(cnn_mem_wdata),
     .cnn_mem_wseq(cnn_mem_wseq), .cnn_mem_rseq(), .cnn_mem_flush_seq(),
+    .cnn_soft_rst(1'b0),
     .cnn_busy(1'b0), .cnn_done(1'b1), .cnn_layer(6'd0),
     .cnn_mem_rdata(32'd0), .cnn_mem_rack_seq(1'b0),
     .cnn_words_count(cnn_words_count), .irq()

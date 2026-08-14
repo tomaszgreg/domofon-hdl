@@ -80,6 +80,12 @@ module domofon_cnn_top (
     input  wire         cnn_mem_wseq,
     input  wire         cnn_mem_rseq,
     input  wire         cnn_mem_flush_seq,
+    // Soft reset request, clk_100 domain, level (CONTROL bit 3 in
+    // domofon_edge_accel_mm). Rising edge starts the drain-then-reset FSM
+    // below. This exists because a server process that dies mid-inference
+    // leaves the engine busy forever: nothing else in this design can bring
+    // it back, and the board then needs a JTAG reprogram to be usable again.
+    input  wire         cnn_soft_rst,
     output logic        cnn_busy,
     output logic        cnn_done,
     output logic [5:0]  cnn_layer,
@@ -146,12 +152,54 @@ module domofon_cnn_top (
     // flops in the clk_cnn domain, same idiom used throughout this file for
     // every other CDC crossing, before using it as this module's actual
     // internal reset.
+    // ------------------------------------------------------------------
+    // Soft reset, in two stages and two domains. Driven by the FSM further
+    // down; declared here because the gated resets have to exist before the
+    // blocks that use them.
+    //
+    // Two stages because the master must not be pulled down with beats owed
+    // to it. Stage one holds only the clk_cnn domain, which stops the engine
+    // issuing; once the AXI channels report idle, stage two takes the
+    // clk_axi domain too and both come back together.
+    //
+    // What is deliberately NOT soft-reset: the clk_100 -> clk_axi input
+    // synchronisers (start_sync and friends). Clearing those while the host
+    // holds a sequence bit high reloads the shift register on release and
+    // manufactures an edge -- i.e. a start nobody asked for, running an
+    // inference on whatever config happens to be in the registers.
+    logic soft_rst_axi;      // stage two, clk_axi domain
+    logic soft_rst_cnn_src;  // stage one, asserted in clk_axi, used in clk_cnn
+
+    wire rst_axi_soft_n = rst_n && !soft_rst_axi;
+
+    // The reset synchroniser below stays on the RAW rst_cnn_n, exactly as it
+    // was before the soft reset existed. Folding the soft reset into ITS
+    // async input is the obvious-looking arrangement and it is wrong twice:
+    // it needs soft_rst_cnn, which is produced by a flop that would then need
+    // resetting by its own output, and -- measured, not guessed -- it puts a
+    // second consumer on the raw PLL-lock signal, which is the pathology this
+    // module's header is about. Built that way it produced the design's only
+    // failing endpoint: recovery -3.878ns from the PLL's own pll_ctrl_reg
+    // into soft_rst_cnn_meta[1].
     logic [2:0] rst_cnn_n_meta;
     always_ff @(posedge clk_cnn or negedge rst_cnn_n) begin
         if (!rst_cnn_n) rst_cnn_n_meta <= 3'b000;
         else            rst_cnn_n_meta <= {rst_cnn_n_meta[1:0], 1'b1};
     end
     wire rst_cnn_n_sync = rst_cnn_n_meta[2];
+
+    // Synchronised into clk_cnn against the ALREADY-synchronised reset, which
+    // both keeps the PLL path out and breaks the loop.
+    logic [1:0] soft_rst_cnn_meta;
+    always_ff @(posedge clk_cnn or negedge rst_cnn_n_sync) begin
+        if (!rst_cnn_n_sync) soft_rst_cnn_meta <= 2'b00;
+        else                 soft_rst_cnn_meta <= {soft_rst_cnn_meta[0], soft_rst_cnn_src};
+    end
+    wire soft_rst_cnn = soft_rst_cnn_meta[1];
+
+    // What the clk_cnn logic actually resets on: the synchronised power-on
+    // reset, plus the soft reset.
+    wire rst_cnn_eff_n = rst_cnn_n_sync && !soft_rst_cnn;
 
     // ------------------------------------------------------------------
     // CDC: 2FF + edge detect on the toggle-sequence bits (clk_100 -> clk_axi)
@@ -191,13 +239,13 @@ module domofon_cnn_top (
     // NEW: start, clk_axi -> clk_cnn (toggle + 2FF + edge, same idiom)
     // ------------------------------------------------------------------
     logic start_toggle_axi;
-    always_ff @(posedge clk_axi or negedge rst_n) begin
-        if (!rst_n) start_toggle_axi <= 1'b0;
+    always_ff @(posedge clk_axi or negedge rst_axi_soft_n) begin
+        if (!rst_axi_soft_n) start_toggle_axi <= 1'b0;
         else if (start_edge) start_toggle_axi <= ~start_toggle_axi;
     end
     logic [2:0] start_toggle_cnn_sync;
-    always_ff @(posedge clk_cnn or negedge rst_cnn_n_sync) begin
-        if (!rst_cnn_n_sync) start_toggle_cnn_sync <= 3'b000;
+    always_ff @(posedge clk_cnn or negedge rst_cnn_eff_n) begin
+        if (!rst_cnn_eff_n) start_toggle_cnn_sync <= 3'b000;
         else                 start_toggle_cnn_sync <= {start_toggle_cnn_sync[1:0], start_toggle_axi};
     end
     wire eng_start_cnn = start_toggle_cnn_sync[2] ^ start_toggle_cnn_sync[1];
@@ -218,7 +266,7 @@ module domofon_cnn_top (
     logic [5:0]   eng_layer_cnn;
 
     domofon_cnn_engine u_engine (
-        .clk(clk_cnn), .rst_n(rst_cnn_n_sync),
+        .clk(clk_cnn), .rst_n(rst_cnn_eff_n),
         .cfg_blob_base(cnn_blob_base),
         .cfg_bufa(cnn_bufa), .cfg_bufb(cnn_bufb),
         .cfg_bufin(cnn_bufin), .cfg_bufout(cnn_bufout),
@@ -238,8 +286,8 @@ module domofon_cnn_top (
     // cnn_busy status output)
     // ------------------------------------------------------------------
     logic [1:0] eng_busy_axi_sync;
-    always_ff @(posedge clk_axi or negedge rst_n) begin
-        if (!rst_n) eng_busy_axi_sync <= 2'b00;
+    always_ff @(posedge clk_axi or negedge rst_axi_soft_n) begin
+        if (!rst_axi_soft_n) eng_busy_axi_sync <= 2'b00;
         else        eng_busy_axi_sync <= {eng_busy_axi_sync[0], eng_busy_cnn};
     end
     wire eng_busy = eng_busy_axi_sync[1];
@@ -247,13 +295,13 @@ module domofon_cnn_top (
     // NEW: done, clk_cnn -> clk_axi (toggle + 2FF + edge -- reconstructs
     // the single-cycle done pulse across the domain crossing)
     logic eng_done_toggle_cnn;
-    always_ff @(posedge clk_cnn or negedge rst_cnn_n_sync) begin
-        if (!rst_cnn_n_sync) eng_done_toggle_cnn <= 1'b0;
+    always_ff @(posedge clk_cnn or negedge rst_cnn_eff_n) begin
+        if (!rst_cnn_eff_n) eng_done_toggle_cnn <= 1'b0;
         else if (eng_done_pulse_cnn) eng_done_toggle_cnn <= ~eng_done_toggle_cnn;
     end
     logic [2:0] eng_done_toggle_axi_sync;
-    always_ff @(posedge clk_axi or negedge rst_n) begin
-        if (!rst_n) eng_done_toggle_axi_sync <= 3'b000;
+    always_ff @(posedge clk_axi or negedge rst_axi_soft_n) begin
+        if (!rst_axi_soft_n) eng_done_toggle_axi_sync <= 3'b000;
         else        eng_done_toggle_axi_sync <= {eng_done_toggle_axi_sync[1:0], eng_done_toggle_cnn};
     end
     wire eng_done_pulse = eng_done_toggle_axi_sync[2] ^ eng_done_toggle_axi_sync[1];
@@ -263,8 +311,8 @@ module domofon_cnn_top (
     // discipline already applied to the clk_100 conduit's own buses;
     // status/diagnostic only, never used for control-flow correctness)
     logic [5:0] eng_layer_axi_sync0, eng_layer_axi_sync1;
-    always_ff @(posedge clk_axi or negedge rst_n) begin
-        if (!rst_n) begin
+    always_ff @(posedge clk_axi or negedge rst_axi_soft_n) begin
+        if (!rst_axi_soft_n) begin
             eng_layer_axi_sync0 <= '0;
             eng_layer_axi_sync1 <= '0;
         end else begin
@@ -298,6 +346,7 @@ module domofon_cnn_top (
     logic         port_ready, port_resp_valid;
     logic [255:0] port_resp_data;
     logic         port_wr_idle;
+    wire          port_rd_idle;
 
     // Shared adapter port, three clients now.
     //
@@ -340,8 +389,8 @@ module domofon_cnn_top (
     // Responses cannot be affected: the first one of a run is many cycles
     // behind the first request, which is itself behind eng_busy rising.
     logic eng_owns;
-    always_ff @(posedge clk_axi or negedge rst_n) begin
-        if (!rst_n) eng_owns <= 1'b0;
+    always_ff @(posedge clk_axi or negedge rst_axi_soft_n) begin
+        if (!rst_axi_soft_n) eng_owns <= 1'b0;
         else        eng_owns <= eng_busy;
     end
     // The pre-processor's request reaches this mux from the other side of the
@@ -382,7 +431,7 @@ module domofon_cnn_top (
     end
 
     domofon_cnn_mem_cdc u_mem_cdc (
-        .clk_cnn(clk_cnn), .rst_cnn_n(rst_cnn_n_sync),
+        .clk_cnn(clk_cnn), .rst_cnn_n(rst_cnn_eff_n),
         .eng_req_valid(eng_req_valid_cnn), .eng_req_ready(eng_req_ready_cnn),
         .eng_req_write(eng_req_write_cnn), .eng_req_addr(eng_req_addr_cnn),
         .eng_req_wdata(eng_req_wdata_cnn), .eng_req_wstrb(eng_req_wstrb_cnn),
@@ -390,7 +439,11 @@ module domofon_cnn_top (
         .eng_resp_valid(eng_resp_valid_cnn), .eng_resp_data(eng_resp_data_cnn),
         .eng_mem_wr_idle(eng_mem_wr_idle_cnn),
 
-        .clk_axi(clk_axi), .rst_axi_n(rst_n),
+        // Both sides of this bridge take the soft reset together. Resetting
+        // one end of a toggle handshake and not the other is what invents
+        // phantom requests -- the clk_cnn end is gated through
+        // rst_cnn_eff_n, so this end has to be gated too.
+        .clk_axi(clk_axi), .rst_axi_n(rst_axi_soft_n),
         .axi_req_valid(eng_req_valid), .axi_req_ready(sel_engine ? port_ready : 1'b0),
         .axi_req_write(eng_req_write), .axi_req_addr(eng_req_addr),
         .axi_req_wdata(eng_req_wdata), .axi_req_wstrb(eng_req_wstrb),
@@ -428,14 +481,75 @@ module domofon_cnn_top (
     wire [31:0]  req_raddr = sel_engine ? eng_req_addr : ld_req_addr;
     assign pre_wr_idle   = port_wr_idle;
 
+    // ------------------------------------------------------------------
+    // Soft reset FSM (clk_axi domain, and reset by rst_n alone -- it must
+    // survive the reset it is generating).
+    // ------------------------------------------------------------------
+    localparam SR_IDLE = 2'd0, SR_DRAIN = 2'd1, SR_HOLD = 2'd2;
+    // Drain bound: single-beat bursts to LPDDR4B come back in tens of
+    // cycles, so 4095 clk_axi (~13us at 310MHz) is a backstop, not a budget.
+    // It is a backstop rather than a hang because bready is tied high and
+    // rready comes out of reset high -- late responses are absorbed either
+    // way, they just are not counted.
+    localparam SR_DRAIN_MAX = 12'd4095;
+
+    logic [1:0]  sr_state;
+    logic [11:0] sr_count;
+    logic [2:0]  soft_req_sync;
+    always_ff @(posedge clk_axi or negedge rst_n) begin
+        if (!rst_n) soft_req_sync <= 3'b000;
+        else        soft_req_sync <= {soft_req_sync[1:0], cnn_soft_rst};
+    end
+    wire soft_req_rise = soft_req_sync[1] && !soft_req_sync[2];
+
+    always_ff @(posedge clk_axi or negedge rst_n) begin
+        if (!rst_n) begin
+            sr_state         <= SR_IDLE;
+            sr_count         <= '0;
+            soft_rst_axi     <= 1'b0;
+            soft_rst_cnn_src <= 1'b0;
+        end else begin
+            unique case (sr_state)
+                SR_IDLE: begin
+                    soft_rst_axi     <= 1'b0;
+                    soft_rst_cnn_src <= 1'b0;
+                    if (soft_req_rise) begin
+                        soft_rst_cnn_src <= 1'b1;   // stop the engine first
+                        sr_count         <= '0;
+                        sr_state         <= SR_DRAIN;
+                    end
+                end
+                SR_DRAIN: begin
+                    sr_count <= sr_count + 12'd1;
+                    if ((port_wr_idle && port_rd_idle) || sr_count == SR_DRAIN_MAX) begin
+                        soft_rst_axi <= 1'b1;
+                        sr_count     <= '0;
+                        sr_state     <= SR_HOLD;
+                    end
+                end
+                SR_HOLD: begin
+                    sr_count <= sr_count + 12'd1;
+                    // 64 clk_axi is comfortably more than the 3-flop clk_cnn
+                    // chain needs to see the assertion at 190MHz.
+                    if (sr_count == 12'd63) begin
+                        soft_rst_axi     <= 1'b0;
+                        soft_rst_cnn_src <= 1'b0;
+                        sr_state         <= SR_IDLE;
+                    end
+                end
+                default: sr_state <= SR_IDLE;
+            endcase
+        end
+    end
+
     domofon_cnn_axi u_axi (
-        .clk(clk_axi), .rst_n(rst_n),
+        .clk(clk_axi), .rst_n(rst_axi_soft_n),
         .req_valid(req_valid), .req_ready(port_ready), .req_write(req_write),
         .req_addr(req_addr), .req_raddr(req_raddr),
         .req_wdata(req_wdata), .req_wstrb(req_wstrb),
         .req_seq_hint(req_hint),
         .resp_valid(port_resp_valid), .resp_data(port_resp_data),
-        .wr_idle(port_wr_idle),
+        .wr_idle(port_wr_idle), .rd_idle(port_rd_idle),
         .m_axi_awaddr(m_axi_awaddr), .m_axi_awburst(m_axi_awburst),
         .m_axi_awid(m_axi_awid), .m_axi_awlen(m_axi_awlen),
         .m_axi_awlock(m_axi_awlock), .m_axi_awqos(m_axi_awqos),
@@ -459,8 +573,8 @@ module domofon_cnn_top (
     );
 
     assign cnn_busy = eng_busy;
-    always_ff @(posedge clk_axi or negedge rst_n) begin
-        if (!rst_n)              cnn_done <= 1'b0;
+    always_ff @(posedge clk_axi or negedge rst_axi_soft_n) begin
+        if (!rst_axi_soft_n)              cnn_done <= 1'b0;
         else if (start_edge)     cnn_done <= 1'b0;
         else if (eng_done_pulse) cnn_done <= 1'b1;
     end
@@ -497,8 +611,8 @@ module domofon_cnn_top (
     logic        pend_store;       // a store waits for the flush write to finish
     logic [31:0] pend_data;
 
-    always_ff @(posedge clk_axi or negedge rst_n) begin
-        if (!rst_n) begin
+    always_ff @(posedge clk_axi or negedge rst_axi_soft_n) begin
+        if (!rst_axi_soft_n) begin
             lstate <= L_IDLE;
             wseq_pending <= 1'b0;
             ld_req_valid <= 1'b0;

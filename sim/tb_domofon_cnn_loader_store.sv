@@ -47,6 +47,7 @@ module tb_domofon_cnn_loader_store;
     .cnn_mem_addr(cnn_mem_addr), .cnn_mem_wdata(cnn_mem_wdata),
     .cnn_mem_wseq(cnn_mem_wseq), .cnn_mem_rseq(1'b0),
     .cnn_mem_flush_seq(cnn_mem_flush_seq),
+    .cnn_soft_rst(1'b0),
     .cnn_busy(), .cnn_done(), .cnn_layer(),
     .cnn_mem_rdata(), .cnn_mem_rack_seq(), .cnn_words_count(cnn_words_count),
 

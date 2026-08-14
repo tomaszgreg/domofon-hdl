@@ -180,6 +180,7 @@ proc add_domofon_edge_accel_component {} {
   add_instantiation_interface_port cnn_ctrl cnn_mem_wseq mem_wseq 1 STD_LOGIC Output
   add_instantiation_interface_port cnn_ctrl cnn_mem_rseq mem_rseq 1 STD_LOGIC Output
   add_instantiation_interface_port cnn_ctrl cnn_mem_flush_seq mem_flush_seq 1 STD_LOGIC Output
+  add_instantiation_interface_port cnn_ctrl cnn_soft_rst soft_rst 1 STD_LOGIC Output
   add_instantiation_interface_port cnn_ctrl cnn_busy busy 1 STD_LOGIC Input
   add_instantiation_interface_port cnn_ctrl cnn_done done 1 STD_LOGIC Input
   add_instantiation_interface_port cnn_ctrl cnn_layer layer 6 STD_LOGIC_VECTOR Input

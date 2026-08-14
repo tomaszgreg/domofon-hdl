@@ -138,6 +138,7 @@ add_interface_port cnn_ctrl cnn_mem_wdata mem_wdata Output 32
 add_interface_port cnn_ctrl cnn_mem_wseq mem_wseq Output 1
 add_interface_port cnn_ctrl cnn_mem_rseq mem_rseq Output 1
 add_interface_port cnn_ctrl cnn_mem_flush_seq mem_flush_seq Output 1
+add_interface_port cnn_ctrl cnn_soft_rst soft_rst Output 1
 add_interface_port cnn_ctrl cnn_busy busy Input 1
 add_interface_port cnn_ctrl cnn_done done Input 1
 add_interface_port cnn_ctrl cnn_layer layer Input 6
