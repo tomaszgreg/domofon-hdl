@@ -213,7 +213,26 @@ proc configure_msgdma_common {inst mode data_width max_byte burst_enable max_bur
   set_instance_parameter_value $inst MODE $mode
   set_instance_parameter_value $inst DATA_WIDTH $data_width
   set_instance_parameter_value $inst USE_FIX_ADDRESS_WIDTH 1
-  set_instance_parameter_value $inst FIX_ADDRESS_WIDTH 38
+  # 32, not 38. All three masters have exactly one memory-mapped connection,
+  # to subsys_hps.f2sdram_adapter_axi4_sub, and Qsys decodes that slave with
+  # addressWidthSysInfo=32 over a 0x0..0x100000000 span. The top six bits of
+  # a 38-bit address therefore go nowhere: they are dropped in the
+  # interconnect, and the driver already writes zero into the extended
+  # descriptor's high-address words (msgdma.go packs readAddr>>32 and
+  # writeAddr>>32) because the board's highest physical address is
+  # 0xbeefffff -- 873MB of DRAM, top of /proc/iomem at ~3.0GiB.
+  #
+  # So this costs an address datapath and a 38->32 adaptation in each of the
+  # three masters, and buys nothing. It also makes the design's address
+  # width disagree with its slave's, which is the sort of disagreement the
+  # interconnect resolves differently depending on what else is attached --
+  # suspected in the FPGA-to-memory failure after the JTAG debug chain (and
+  # with it the 40-bit address span extender) was removed.
+  #
+  # Nothing here reaches LPDDR4B: that memory is wired outside Qsys straight
+  # to the CNN engine's own AXI master, and its address bus in golden_top.v
+  # is 30 bits wide, narrower than this either way.
+  set_instance_parameter_value $inst FIX_ADDRESS_WIDTH [domofon_env_int DOMOFON_DMA_ADDRESS_WIDTH 32]
   set_instance_parameter_value $inst MAX_BYTE $max_byte
   set_instance_parameter_value $inst TRANSFER_TYPE {Unaligned Accesses}
   set_instance_parameter_value $inst BURST_ENABLE $burst_enable
