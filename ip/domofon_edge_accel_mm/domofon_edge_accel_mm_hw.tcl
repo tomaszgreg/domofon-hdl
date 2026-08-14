@@ -36,6 +36,18 @@ proc domofon_edge_accel_add_files {entity_name} {
   add_fileset_file preproc_pkg.sv SYSTEM_VERILOG PATH [file join $rtl_dir preproc_pkg.sv]
   add_fileset_file domofon_pixel_core.sv SYSTEM_VERILOG PATH [file join $rtl_dir domofon_pixel_core.sv]
   add_fileset_file domofon_edge_stream_wrapper.sv SYSTEM_VERILOG PATH [file join $rtl_dir domofon_edge_stream_wrapper.sv]
+  # The 4 px/clock pair. Both listed even though only the x4 wrapper is
+  # instantiated today: the 1-pixel core is still the reference the
+  # differential bench measures against, and dropping it from the fileset
+  # would make that bench unbuildable from the component.
+  # domofon_pixel_filter is a separate module only the x4 core instantiates
+  # (four times, one per lane) -- the 1-pixel core has the filter inline, which
+  # is why this file was never in the project before and why leaving it out
+  # elaborates cleanly right up to "undefined entity domofon_pixel_filter".
+  add_fileset_file domofon_pixel_filter.sv SYSTEM_VERILOG PATH [file join $rtl_dir domofon_pixel_filter.sv]
+  add_fileset_file domofon_pixel_core_x4.sv SYSTEM_VERILOG PATH [file join $rtl_dir domofon_pixel_core_x4.sv]
+  add_fileset_file domofon_edge_stream_wrapper_x4.sv SYSTEM_VERILOG PATH [file join $rtl_dir domofon_edge_stream_wrapper_x4.sv]
+  add_fileset_file domofon_cnn_preproc_x4.sv SYSTEM_VERILOG PATH [file join $rtl_dir domofon_cnn_preproc_x4.sv]
   add_fileset_file domofon_edge_accel_mm.sv SYSTEM_VERILOG PATH [file join $rtl_dir domofon_edge_accel_mm.sv] TOP_LEVEL_FILE
 }
 
