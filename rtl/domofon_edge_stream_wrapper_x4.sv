@@ -434,7 +434,13 @@ module domofon_edge_stream_wrapper_x4 #(
       hq_wr_sel <= 2'd0;
       hq_rd_sel <= 2'd0;
       hq_count  <= '0;
-      hough_queue_dropped <= 32'd0;
+      // NOT zero: whatever the previous frame left queued is being thrown
+      // away right here, and counting it is the difference between a
+      // measurable loss and an invisible one. ~26k votes a frame went
+      // missing this way and showed up in no counter at all -- admitted fell
+      // from 28,770 to 2,829 while dropped went DOWN, which is exactly the
+      // signature of loss that nothing is counting.
+      hough_queue_dropped <= 32'(hq_count);
       vote_valid <= 1'b0;
     end else begin
       // Each pointer is a plain up-counter -- that is the whole reason the
