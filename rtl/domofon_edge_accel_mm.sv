@@ -308,6 +308,11 @@ module domofon_edge_accel_mm #(
   localparam logic [5:0] ADDR_PREPROC_BASE   = 6'h36;  // 0xd8
   localparam logic [5:0] ADDR_PREPROC_LUT    = 6'h37;  // 0xdc
   localparam logic [5:0] ADDR_PREPROC_STATUS = 6'h38;  // 0xe0
+  // Candidates the x4 wrapper's Hough queue refused. Kept separate from
+  // HOUGH_DROPPED_COUNT because the two have different cures: the voter's
+  // own drops mean its FIFO or the vote budget, this one means four lanes
+  // outran a one-per-clock drain.
+  localparam logic [5:0] ADDR_HOUGH_QUEUE_DROPPED = 6'h39;  // 0xe4
 
   localparam logic [5:0]  ADDR_FPGA_ID   = 6'h2d;
   localparam logic [5:0]  ADDR_FPGA_CAPS = 6'h2e;
@@ -362,6 +367,7 @@ module domofon_edge_accel_mm #(
   logic [31:0] cfg_hough_max_votes;
   logic [31:0] hough_hit_count;
   logic [31:0] hough_dropped_count;
+  logic [31:0] hough_queue_dropped;
 
   logic        control_enable;
   logic        control_irq_enable;
@@ -457,27 +463,6 @@ module domofon_edge_accel_mm #(
   // NOTE: the decoder's Y is studio range (16-235). The host must scale the
   // edge threshold and the light-ROI mean accordingly -- both are one
   // number per frame, so neither costs a pass over the pixels.
-  logic [1:0] gray_sel;
-  logic [7:0] gray_byte;
-  // Byte order verified against hardware, not assumed: a bit-exact software
-  // model of the whole edge path (hdl/scripts/edge_model.py) reproduced the
-  // fabric's edge bitmap exactly only when the four pixels of a beat were
-  // reversed, and differed on 4% of pixels otherwise. The first pixel of the
-  // group therefore sits in the MOST significant byte.
-  //
-  // The original equivalence test could not have caught this: its testbench
-  // packed the beat with the same convention the unpacker read it back with,
-  // so it checked one assumption against itself rather than against the DMA
-  // stream. Reversed order produced ~30% spurious edges, from the artificial
-  // steps at every fourth pixel.
-  always_comb begin
-    unique case (gray_sel)
-      2'd0:    gray_byte = ast_in_data[31:24];
-      2'd1:    gray_byte = ast_in_data[23:16];
-      2'd2:    gray_byte = ast_in_data[15:8];
-      default: gray_byte = ast_in_data[7:0];
-    endcase
-  end
   // The pre-processor's frame start is the STREAM's, not the pixel core's.
   //
   // frame_start_accept below is qualified by stream_in_valid, which is
@@ -517,13 +502,11 @@ module domofon_edge_accel_mm #(
     if (!rst_n)                   sop_pending <= 1'b0;
     else if (!control_enable)     sop_pending <= 1'b0;
     else if (preproc_frame_start) sop_pending <= 1'b1;
-    else if (stream_in_valid && stream_in_ready && (gray_sel == 2'd0))
+    else if (stream_in_valid && stream_in_ready)
                                   sop_pending <= 1'b0;
   end
 
-  wire stream_in_sop = preproc_enable
-      ? (sop_pending          && (gray_sel == 2'd0))
-      : (ast_in_startofpacket && (gray_sel == 2'd0));
+  wire stream_in_sop = preproc_enable ? sop_pending : ast_in_startofpacket;
 
   // With the pre-processor running the stream carries I420, and only its luma
   // beats are pixels. Disabled, luma_beat is constantly high and this is the
@@ -535,8 +518,10 @@ module domofon_edge_accel_mm #(
   // Two consumers now. A beat leaves when both are done with it: the
   // pre-processor takes chroma alone at one beat per clock, and luma is held
   // the four clocks the pixel core needs to walk its four pixels.
-  wire core_ready_now = control_enable && config_valid && stream_in_ready &&
-                        (gray_sel == 2'd3);
+  // Was `&& (gray_sel == 2'd3)`: the beat used to be held the four clocks the
+  // 1-pixel core needed to walk it. domofon_pixel_core_x4 takes all four in
+  // one clock, so the beat leaves immediately and the byte walk is gone.
+  wire core_ready_now = control_enable && config_valid && stream_in_ready;
   assign ast_in_ready = cnn_up_busy
       ? (cnn_up_state == UP_FETCH)
       : preproc_enable
@@ -544,7 +529,7 @@ module domofon_edge_accel_mm #(
           : core_ready_now;
   assign frame_start_accept = stream_in_valid && stream_in_ready && stream_in_sop;
 
-  domofon_cnn_preproc #(.InW(PREPROC_W), .InH(PREPROC_H)) u_preproc (
+  domofon_cnn_preproc_x4 #(.InW(PREPROC_W), .InH(PREPROC_H)) u_preproc (
       .clk(clk), .rst_n(rst_n),
       .frame_start(preproc_frame_start),
       .cfg_enable(preproc_enable),
@@ -558,11 +543,6 @@ module domofon_edge_accel_mm #(
       .busy(preproc_busy_w)
   );
 
-  always_ff @(posedge clk) begin
-    if (!rst_n)                 gray_sel <= 2'd0;
-    else if (!control_enable)   gray_sel <= 2'd0;
-    else if (stream_in_valid && stream_in_ready) gray_sel <= gray_sel + 2'd1;
-  end
 
   // Result-burst engine. One cnn_mem read in flight at a time, because that
   // is all the conduit offers: rseq/rack_seq is a toggle handshake with no
@@ -741,7 +721,7 @@ module domofon_edge_accel_mm #(
   assign cnn_mem_wdata = cnn_up_busy ? cnn_up_wdata : cnn_csr_mem_wdata;
   assign cnn_mem_wseq  = cnn_csr_mem_wseq ^ cnn_up_wseq;
 
-  domofon_edge_stream_wrapper #(
+  domofon_edge_stream_wrapper_x4 #(
     .MAX_WIDTH(MAX_WIDTH)
   ) stream_wrapper (
     .clk(clk),
@@ -759,7 +739,21 @@ module domofon_edge_accel_mm #(
     .cfg_edge_threshold(cfg_edge_threshold),
     .in_valid(stream_in_valid),
     .in_ready(stream_in_ready),
-    .in_gray(gray_byte),
+    // Byte order matters and is not the obvious one. The beat carries its
+    // FIRST pixel in [31:24], while domofon_pixel_core_x4 indexes lane 0 at
+    // [7:0] -- so the beat is reversed here, and straight through the image
+    // would come out mirrored within every group of four, silently.
+    //
+    // That order is not an assumption. The byte walk this replaces carried a
+    // note recording how it was established: a bit-exact software model of
+    // the whole edge path (scripts/edge_model.py) reproduced the fabric's
+    // bitmap only with the four pixels reversed, and the wrong order produced
+    // ~30% spurious edges from the artificial step at every fourth pixel. The
+    // equivalence test in place at the time could not have caught it -- its
+    // testbench packed the beat with the same convention it unpacked with,
+    // checking an assumption against itself.
+    .in_gray4({ast_in_data[7:0], ast_in_data[15:8],
+               ast_in_data[23:16], ast_in_data[31:24]}),
     .in_startofpacket(stream_in_sop),
     .edge_valid(ast_edge_valid),
     .edge_ready(ast_edge_ready),
@@ -782,7 +776,8 @@ module domofon_edge_accel_mm #(
     .ast_hough_startofpacket(hough_src_sop),
     .ast_hough_endofpacket(hough_src_eop),
     .hough_hit_count(hough_hit_count),
-    .hough_dropped_count(hough_dropped_count)
+    .hough_dropped_count(hough_dropped_count),
+    .hough_queue_dropped(hough_queue_dropped)
   );
 
   always_ff @(posedge clk) begin
@@ -1037,6 +1032,7 @@ module domofon_edge_accel_mm #(
         ADDR_HOUGH_MAX_VOTES: avs_readdata = cfg_hough_max_votes;
         ADDR_HOUGH_HIT_COUNT: avs_readdata = hough_hit_count;
         ADDR_HOUGH_DROPPED_COUNT: avs_readdata = hough_dropped_count;
+        ADDR_HOUGH_QUEUE_DROPPED: avs_readdata = hough_queue_dropped;
         ADDR_CNN_CTRL:      avs_readdata = {30'd0, cnn_mem_owner, 1'b0};
         ADDR_CNN_STATUS:    avs_readdata = {23'd0, cnn_mem_rack_seq,
                                             cnn_layer, cnn_done, cnn_busy};
