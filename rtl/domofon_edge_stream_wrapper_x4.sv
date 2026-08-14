@@ -352,8 +352,12 @@ module domofon_edge_stream_wrapper_x4 #(
     end
   end
 
+  // Pop only when the voter can actually take it. Without this the queue
+  // feeds one per clock into a block that consumes one per ~9, and the
+  // surplus is dropped INSIDE the voter where this queue's depth cannot help.
   logic hq_pop;
-  assign hq_pop = (hq_count != 0);
+  logic hough_cand_ready;
+  assign hq_pop = (hq_count != 0) && hough_cand_ready;
 
   // Synchronous read of every bank's head, with a write-first bypass: a bank
   // written at the address it is being read from would otherwise hand out the
@@ -482,7 +486,8 @@ module domofon_edge_stream_wrapper_x4 #(
     .ast_hough_startofpacket(ast_hough_startofpacket),
     .ast_hough_endofpacket(ast_hough_endofpacket),
     .hit_count(hough_hit_count),
-    .dropped_count(hough_dropped_count)
+    .dropped_count(hough_dropped_count),
+    .cand_ready(hough_cand_ready)
   );
 
   // ------------------------------------------------------------------

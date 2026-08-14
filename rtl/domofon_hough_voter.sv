@@ -77,7 +77,21 @@ module domofon_hough_voter (
     // dump mode = total votes accumulated (45 x admitted pixels), which the
     // HPS checks against the sum of all dumped bins every frame.
     output logic [31:0]  hit_count,
-    output logic [31:0]  dropped_count
+    output logic [31:0]  dropped_count,
+
+    // Backpressure toward whatever feeds filter_x/y. Exactly the condition
+    // under which a candidate would be accepted, so a producer that holds
+    // when this is low loses nothing to dropped_count.
+    //
+    // Nothing needed it while the pixel core walked one pixel per clock: the
+    // input FIFO had the whole frame to drain into. At four pixels a clock
+    // the frame arrives 4x faster, this block's sweep rate is unchanged (~45
+    // thetas per candidate), and the FIFO overruns on busy frames -- measured
+    // on the board, dropped went from 0 to 127 in a frame. The candidate
+    // queue in domofon_edge_stream_wrapper_x4 is 1024 deep against this
+    // FIFO's 256, so holding there instead of pushing into a full FIFO is
+    // strictly better.
+    output wire          cand_ready
 );
 
   localparam int NTheta       = 45;
@@ -149,6 +163,7 @@ module domofon_hough_voter (
   wire budget_ok = (votes_issued < cfg_max_votes);
   wire push_edge = cfg_enable && filter_valid && edge_flag;
   wire push_ok   = push_edge && accepting_pixels && !fifo_full && budget_ok;
+  assign cand_ready = accepting_pixels && !fifo_full && budget_ok;
 
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
