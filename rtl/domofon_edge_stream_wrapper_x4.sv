@@ -274,21 +274,46 @@ module domofon_edge_stream_wrapper_x4 #(
   // ------------------------------------------------------------------
   // Hough candidate queue: up to 4 writes a clock, 1 read
   // ------------------------------------------------------------------
-  localparam int HQ_DEPTH = 1024;
-  localparam int HQ_AW    = $clog2(HQ_DEPTH);      // index into the queue
-  localparam int HQ_BAW   = HQ_AW - 2;             // index within a bank
+  // Four banks, one write port each, because up to four candidates land per
+  // clock. Entry n lives in bank n[1:0] at that bank's own address.
+  //
+  // EVERY detail below is about getting M20K inference, and the first version
+  // got none of it: a combinational read (`always_comb ... hq_dout = bank[ptr]`)
+  // and an address computed as `(wr_ptr + j) >> 2` inside the index. Quartus
+  // built the whole 1024x32 out of LUTRAM and registers and the fitter asked
+  // for 135,087 LUTs on a 93,600-LUT device. The 1-pixel wrapper carries a
+  // comment warning about exactly the combinational-read half of this, twelve
+  // lines above where I wrote it.
+  //
+  // So: synchronous read, and each bank keeps its OWN pointers, which are
+  // plain up-counters. No arithmetic ever appears inside an array index.
+  localparam int HQ_BANK_DEPTH = 256;        // 1024 candidates total
+  localparam int HQ_BAW        = $clog2(HQ_BANK_DEPTH);
 
-  // Four banks, addressed by n>>2, selected by n[1:0]. One write port each.
-  logic [31:0] hq_b0 [0:(HQ_DEPTH/4)-1];
-  logic [31:0] hq_b1 [0:(HQ_DEPTH/4)-1];
-  logic [31:0] hq_b2 [0:(HQ_DEPTH/4)-1];
-  logic [31:0] hq_b3 [0:(HQ_DEPTH/4)-1];
+  // 1024, which is generous on purpose and costs 4 M20K now that the banks
+  // actually infer as memory. Production density is ~0.5% -- ~9,900
+  // candidates over 518,400 clocks, no contest -- but this intercom runs at
+  // night, and a dark high-gain frame is mostly sensor noise, which is mostly
+  // edges. The differential bench's noise frame is that case deliberately:
+  // 1296 candidates arriving over 384 clocks against a 1/clock drain, so the
+  // backlog peaks near 912. Sizing for the pathological frame rather than the
+  // typical one is the difference between "drops are impossible" and "drops
+  // happen on exactly the nights nobody is watching the logs".
+  logic [31:0] hq_m0 [0:HQ_BANK_DEPTH-1];
+  logic [31:0] hq_m1 [0:HQ_BANK_DEPTH-1];
+  logic [31:0] hq_m2 [0:HQ_BANK_DEPTH-1];
+  logic [31:0] hq_m3 [0:HQ_BANK_DEPTH-1];
+  logic [HQ_BAW-1:0] wp0, wp1, wp2, wp3;
+  logic [HQ_BAW-1:0] rp0, rp1, rp2, rp3;
+  logic [31:0] hd0, hd1, hd2, hd3;           // registered head of each bank
 
-  logic [HQ_AW-1:0] hq_wr_ptr, hq_rd_ptr;
-  logic [HQ_AW:0]   hq_count;
+  localparam int HQ_DEPTH = 4 * HQ_BANK_DEPTH;
+  localparam int HQ_AW    = $clog2(HQ_DEPTH);
 
-  // Candidates from this beat: the valid lanes whose edge flag is set,
-  // compacted the same way ebits is.
+  logic [1:0]     hq_wr_sel, hq_rd_sel;      // round-robin position
+  logic [HQ_AW:0] hq_count;
+
+  // Candidates from this beat: valid lanes whose edge flag is set, compacted.
   logic [15:0] cand_x [4];
   logic [15:0] cand_y [4];
   logic [2:0]  cand_n;
@@ -307,25 +332,50 @@ module domofon_edge_stream_wrapper_x4 #(
     end
   end
 
-  logic [3:0] hq_room;              // how many of cand_n actually fit
+  logic [2:0] hq_room;
   always_comb begin
-    if (({1'b0, hq_count} + {4'd0, cand_n}) <= (HQ_AW+1)'(HQ_DEPTH))
-      hq_room = {1'b0, cand_n};
+    if (({1'b0, hq_count} + {6'd0, cand_n}) <= (HQ_AW+2)'(HQ_DEPTH))
+      hq_room = cand_n;
     else
-      hq_room = 4'((HQ_AW+1)'(HQ_DEPTH) - hq_count);
+      hq_room = 3'((HQ_AW+2)'(HQ_DEPTH) - {1'b0, hq_count});
   end
 
-  // Read side: present one candidate per clock to the voter.
-  logic        hq_pop;
-  logic [31:0] hq_dout;
+  // Bank b takes the candidate at round-robin position j = (b - wr_sel) mod 4,
+  // and only if that position is within this beat's room.
+  logic [3:0]  bwr;
+  logic [31:0] bdat [4];
+  always_comb begin
+    for (int b = 0; b < 4; b++) begin
+      automatic logic [1:0] j = 2'(b) - hq_wr_sel;
+      bwr[b]  = ({1'b0, j} < hq_room);
+      bdat[b] = {cand_y[j], cand_x[j]};
+    end
+  end
+
+  logic hq_pop;
   assign hq_pop = (hq_count != 0);
 
+  // Synchronous read of every bank's head, with a write-first bypass: a bank
+  // written at the address it is being read from would otherwise hand out the
+  // previous frame's word for one clock.
+  always_ff @(posedge clk) begin
+    if (bwr[0]) hq_m0[wp0] <= bdat[0];
+    if (bwr[1]) hq_m1[wp1] <= bdat[1];
+    if (bwr[2]) hq_m2[wp2] <= bdat[2];
+    if (bwr[3]) hq_m3[wp3] <= bdat[3];
+    hd0 <= (bwr[0] && wp0 == rp0) ? bdat[0] : hq_m0[rp0];
+    hd1 <= (bwr[1] && wp1 == rp1) ? bdat[1] : hq_m1[rp1];
+    hd2 <= (bwr[2] && wp2 == rp2) ? bdat[2] : hq_m2[rp2];
+    hd3 <= (bwr[3] && wp3 == rp3) ? bdat[3] : hq_m3[rp3];
+  end
+
+  logic [31:0] hq_dout;
   always_comb begin
-    unique case (hq_rd_ptr[1:0])
-      2'd0:    hq_dout = hq_b0[hq_rd_ptr[HQ_AW-1:2]];
-      2'd1:    hq_dout = hq_b1[hq_rd_ptr[HQ_AW-1:2]];
-      2'd2:    hq_dout = hq_b2[hq_rd_ptr[HQ_AW-1:2]];
-      default: hq_dout = hq_b3[hq_rd_ptr[HQ_AW-1:2]];
+    unique case (hq_rd_sel)
+      2'd0:    hq_dout = hd0;
+      2'd1:    hq_dout = hd1;
+      2'd2:    hq_dout = hd2;
+      default: hq_dout = hd3;
     endcase
   end
 
@@ -362,39 +412,48 @@ module domofon_edge_stream_wrapper_x4 #(
 
   always_ff @(posedge clk) begin
     if (!rst_n) begin
-      hq_wr_ptr <= '0;
-      hq_rd_ptr <= '0;
+      wp0 <= '0; wp1 <= '0; wp2 <= '0; wp3 <= '0;
+      rp0 <= '0; rp1 <= '0; rp2 <= '0; rp3 <= '0;
+      hq_wr_sel <= 2'd0;
+      hq_rd_sel <= 2'd0;
       hq_count  <= '0;
       hough_queue_dropped <= 32'd0;
       vote_valid <= 1'b0;
       vote_x <= 16'd0;
       vote_y <= 16'd0;
+    end else if (accept_beat && in_startofpacket) begin
+      // A new frame abandons whatever the last one left queued; the voter is
+      // resetting its own state on the same edge, so carrying candidates
+      // across would attribute them to the wrong frame.
+      wp0 <= '0; wp1 <= '0; wp2 <= '0; wp3 <= '0;
+      rp0 <= '0; rp1 <= '0; rp2 <= '0; rp3 <= '0;
+      hq_wr_sel <= 2'd0;
+      hq_rd_sel <= 2'd0;
+      hq_count  <= '0;
+      hough_queue_dropped <= 32'd0;
+      vote_valid <= 1'b0;
     end else begin
-      if (accept_beat && in_startofpacket) begin
-        hq_wr_ptr <= '0;
-        hq_rd_ptr <= '0;
-        hq_count  <= '0;
-        hough_queue_dropped <= 32'd0;
+      // Each pointer is a plain up-counter -- that is the whole reason the
+      // banks infer as M20K.
+      if (bwr[0]) wp0 <= wp0 + 1'b1;
+      if (bwr[1]) wp1 <= wp1 + 1'b1;
+      if (bwr[2]) wp2 <= wp2 + 1'b1;
+      if (bwr[3]) wp3 <= wp3 + 1'b1;
+      hq_wr_sel <= hq_wr_sel + 2'(hq_room);
+
+      if (hq_pop) begin
+        unique case (hq_rd_sel)
+          2'd0:    rp0 <= rp0 + 1'b1;
+          2'd1:    rp1 <= rp1 + 1'b1;
+          2'd2:    rp2 <= rp2 + 1'b1;
+          default: rp3 <= rp3 + 1'b1;
+        endcase
+        hq_rd_sel <= hq_rd_sel + 2'd1;
       end
 
-      for (int j = 0; j < 4; j++) begin
-        if (4'(j) < hq_room) begin
-          unique case (HQ_AW'(hq_wr_ptr + HQ_AW'(j)) & HQ_AW'(3))
-            HQ_AW'(0): hq_b0[HQ_AW'(hq_wr_ptr + HQ_AW'(j)) >> 2] <= {cand_y[j], cand_x[j]};
-            HQ_AW'(1): hq_b1[HQ_AW'(hq_wr_ptr + HQ_AW'(j)) >> 2] <= {cand_y[j], cand_x[j]};
-            HQ_AW'(2): hq_b2[HQ_AW'(hq_wr_ptr + HQ_AW'(j)) >> 2] <= {cand_y[j], cand_x[j]};
-            default:   hq_b3[HQ_AW'(hq_wr_ptr + HQ_AW'(j)) >> 2] <= {cand_y[j], cand_x[j]};
-          endcase
-        end
-      end
-
-      if (!(accept_beat && in_startofpacket)) begin
-        hq_wr_ptr <= hq_wr_ptr + HQ_AW'(hq_room);
-        hq_count  <= hq_count + (HQ_AW+1)'(hq_room) - (HQ_AW+1)'(hq_pop ? 1 : 0);
-        if (hq_pop) hq_rd_ptr <= hq_rd_ptr + 1'b1;
-        if ({4'd0, cand_n} != hq_room)
-          hough_queue_dropped <= hough_queue_dropped + 32'({4'd0, cand_n} - hq_room);
-      end
+      hq_count <= hq_count + (HQ_AW+1)'(hq_room) - (HQ_AW+1)'(hq_pop ? 1 : 0);
+      if (cand_n != hq_room)
+        hough_queue_dropped <= hough_queue_dropped + 32'(cand_n - hq_room);
 
       vote_valid <= hq_pop;
       vote_x <= hq_dout[15:0];
