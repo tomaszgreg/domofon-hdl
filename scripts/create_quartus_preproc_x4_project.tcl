@@ -13,7 +13,7 @@
 set script_dir [file dirname [file normalize [info script]]]
 set project_dir [file normalize [file join $script_dir .. build quartus_preproc_x4]]
 set project_name domofon_cnn_preproc_x4
-set revision_name domofon_cnn_preproc
+set revision_name domofon_cnn_preproc_x4
 set default_device A5EB013BB23BE4SCS
 set default_top_level domofon_cnn_preproc_x4
 

@@ -196,13 +196,27 @@ module domofon_pixel_core_x4 #(
   );
 
   // ------------------------------------------------------------------
-  // accumulator contributions: 0..4 pixels per cycle
+  // accumulator contributions: 0..4 pixels per cycle, one stage LATER
   // ------------------------------------------------------------------
-  logic [2:0]  light_n;
-  logic [9:0]  light_add;
-  logic [2:0]  lap_n;
-  logic signed [15:0] lap_add;
-  logic [29:0] lapsq_add;
+  // Four lanes made this the critical path and by a long way. Measured on the
+  // standalone project: the 1-pixel core reaches 111.02 MHz, this one first
+  // came out at 58.17, with the worst path running from a line-buffer output
+  // register through the window, the whole filter including the laplacian
+  // SQUARE, a four-way sum of those squares and finally a 64-bit accumulate
+  // -- 14 levels of logic and 17.2ns of data delay in one cycle. The 1-pixel
+  // core walks the same chain with one square and one add and clears 100MHz;
+  // four of them do not.
+  //
+  // So the accumulate moves behind the register that already exists for the
+  // filter outputs: stage 1 is the filter, stage 2 sums and accumulates.
+  // The lane's own results are registered anyway (they are outputs), so this
+  // costs only the hit flags and the squares in flip-flops.
+  //
+  // frame_done moves with it, one cycle later than the last filter result,
+  // so that "frame_done" keeps meaning "the statistics are final". In the
+  // 1-pixel core it coincides with the last filter_valid; here it lands in
+  // the cycle after, which is the case the wrapper's byte packer already
+  // handles (its `else if (core_frame_done && pack_count != 0)` branch).
   logic        row_ok;
   logic [3:0]  lane_ok;
 
@@ -214,13 +228,28 @@ module domofon_pixel_core_x4 #(
     // gating at the right-hand edge.
     for (int j = 0; j < 4; j++)
       lane_ok[j] = row_ok && ((x != 16'd0) || (j >= 2));
+  end
 
+  // ---- stage 1 registers, beside the filter outputs --------------------
+  logic [3:0]  s1_face, s1_light, s1_valid;
+  logic [27:0] s1_lapsq [4];
+  logic [7:0]  s1_gray  [4];
+  logic        s1_take, s1_sop, s1_last;
+
+  // ---- stage 2: the sums, now on registered inputs ---------------------
+  logic [2:0]  light_n;
+  logic [9:0]  light_add;
+  logic [2:0]  lap_n;
+  logic signed [15:0] lap_add;
+  logic [29:0] lapsq_add;
+
+  always_comb begin
     light_n = 3'd0;
     light_add = 10'd0;
     for (int j = 0; j < 4; j++) begin
-      if (light_hit[j]) begin
+      if (s1_light[j]) begin
         light_n   = light_n + 3'd1;
-        light_add = light_add + {2'b0, gray_next4[8*j +: 8]};
+        light_add = light_add + {2'b0, s1_gray[j]};
       end
     end
 
@@ -228,10 +257,10 @@ module domofon_pixel_core_x4 #(
     lap_add = 16'sd0;
     lapsq_add = 30'd0;
     for (int j = 0; j < 4; j++) begin
-      if (lane_ok[j] && face_hit[j]) begin
+      if (s1_valid[j] && s1_face[j]) begin
         lap_n     = lap_n + 3'd1;
-        lap_add   = lap_add + 16'($signed(f_lap[j]));
-        lapsq_add = lapsq_add + {2'b0, f_lapsq[j]};
+        lap_add   = lap_add + 16'($signed(laplacian_value[j]));
+        lapsq_add = lapsq_add + {2'b0, s1_lapsq[j]};
       end
     end
   end
@@ -263,20 +292,20 @@ module domofon_pixel_core_x4 #(
       frame_done <= 1'b0;
       gray_valid <= 1'b0;
       filter_valid <= 4'b0000;
+      s1_valid <= 4'b0000;
+      s1_take  <= 1'b0;
+      s1_sop   <= 1'b0;
+      s1_last  <= 1'b0;
 
       if (frame_start) begin
         x <= '0;
         y <= '0;
-        lap_count <= '0;
-        lap_sum <= '0;
-        lap_sumsq <= '0;
-        light_count <= '0;
-        light_sum <= '0;
         prev_row_quad_d <= '0;
         prev2_row_quad_d <= '0;
         cur_row_quad_d <= '0;
       end
 
+      // ---- stage 1: window, filters, and everything stage 2 will need ----
       if (pixel_valid && pixel_ready) begin
         gray_valid  <= 1'b1;
         gray_value4 <= gray_next4;
@@ -289,35 +318,25 @@ module domofon_pixel_core_x4 #(
         prev2_row_quad_d <= prev2_row_quad;
         cur_row_quad_d   <= gray_next4;
 
-        if (light_n != 3'd0) begin
-          // Load-first on SOP for the same reason the 1-pixel core does it:
-          // frame_start arrives on the cycle the first pixels are accepted,
-          // in this same always_ff, so a plain increment would override the
-          // clear above and carry the ROI sums across frames.
-          if (frame_start) begin
-            light_count <= {29'd0, light_n};
-            light_sum   <= {54'd0, light_add};
-          end else begin
-            light_count <= light_count + {29'd0, light_n};
-            light_sum   <= light_sum + {54'd0, light_add};
-          end
+        s1_take <= 1'b1;
+        s1_sop  <= frame_start;
+        for (int j = 0; j < 4; j++) begin
+          s1_light[j] <= light_hit[j];
+          s1_gray[j]  <= gray_next4[8*j +: 8];
         end
 
         if (row_ok) begin
           filter_valid <= lane_ok;
+          s1_valid     <= lane_ok;
           for (int j = 0; j < 4; j++) begin
             filter_x[j] <= center_x[j];
             filter_y[j] <= center_y;
             sobel_magnitude[j] <= {2'b00, f_sobel[j]};
             laplacian_value[j] <= {{2{f_lap[j][13]}}, f_lap[j]};
+            s1_face[j]  <= face_hit[j];
+            s1_lapsq[j] <= f_lapsq[j];
           end
           edge_flag <= f_edge & lane_ok;
-
-          if (lap_n != 3'd0) begin
-            lap_count  <= lap_count + {29'd0, lap_n};
-            lap_sum    <= lap_sum + {{48{lap_add[15]}}, lap_add};
-            lap_sumsq  <= lap_sumsq + {34'd0, lapsq_add};
-          end
         end
 
         if (x + 16'd4 >= cfg_width) begin
@@ -328,7 +347,7 @@ module domofon_pixel_core_x4 #(
           cur_row_quad_d <= '0;
           if (y + 16'd1 >= cfg_height) begin
             y <= '0;
-            frame_done <= 1'b1;
+            s1_last <= 1'b1;
           end else begin
             y <= y + 16'd1;
           end
@@ -336,6 +355,38 @@ module domofon_pixel_core_x4 #(
           x <= x + 16'd4;
         end
       end
+
+      // ---- stage 2: the sums and the 64-bit accumulates ------------------
+      if (s1_take) begin
+        if (light_n != 3'd0) begin
+          light_count <= light_count + {29'd0, light_n};
+          light_sum   <= light_sum + {54'd0, light_add};
+        end
+        if (lap_n != 3'd0) begin
+          lap_count  <= lap_count + {29'd0, lap_n};
+          lap_sum    <= lap_sum + {{48{lap_add[15]}}, lap_add};
+          lap_sumsq  <= lap_sumsq + {34'd0, lapsq_add};
+        end
+      end
+
+      // The accumulator clear sits AFTER the accumulate on purpose. The
+      // 1-pixel core clears and accumulates on the same edge and needs a
+      // load-first special case to stop the clear being overridden; here the
+      // two are a cycle apart in the normal case, and back to back frames are
+      // the only way they can collide. Giving the clear the last word means a
+      // new frame can never inherit the previous one's sums -- the safe side
+      // of that collision.
+      if (frame_start) begin
+        lap_count <= '0;
+        lap_sum <= '0;
+        lap_sumsq <= '0;
+        light_count <= '0;
+        light_sum <= '0;
+      end
+
+      // One cycle behind the last filter result, so it still means "the
+      // statistics are final".
+      if (s1_last) frame_done <= 1'b1;
     end
   end
 
