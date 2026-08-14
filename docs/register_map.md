@@ -6,7 +6,7 @@ tabeli sa podane jako offsety bajtowe widziane przez software.
 
 | Offset | Nazwa | R/W | Opis |
 | --- | --- | --- | --- |
-| `0x00` | `CONTROL` | R/W | bit0 `enable`, bit1 `irq_enable`, bit2 nieuzywany (dawne `bgr_order`), bit3 `soft_reset` |
+| `0x00` | `CONTROL` | R/W | bit0 `enable`, bit1 `irq_enable`, bit2 i bit3 nieuzywane (dawne `bgr_order` i `gray input`), bit8 `soft_reset` |
 | `0x04` | `STATUS` | R/W1C | bit0 `busy`, bit1 `done`, bit2 `error`; zapis `1` do bit1/bit2 czysci flagi |
 | `0x08` | `FRAME_SIZE` | R/W | `[15:0] width`, `[31:16] height` |
 | `0x0c` | `FACE_ROI_XY` | R/W | `[15:0] x`, `[31:16] y` |
@@ -48,7 +48,7 @@ kontraktu software, ale aktualny RTL nie wykonuje jeszcze dostepow master do
 pamieci. W pierwszej integracji to mSGDMA czyta i zapisuje bufory, a wrapper
 dostaje/publikuje tylko strumienie.
 
-## `CONTROL` bit3 -- reset miekki
+## `CONTROL` bit8 -- reset miekki
 
 Samokasujacy sie. Software zapisuje bit i nigdy go nie czysci -- to warunek
 uzytecznosci, bo wolajacym jest sciezka startowa, ktora z zalozenia nie wie,
@@ -76,10 +76,20 @@ czyli start inferencji, o ktory nikt nie prosil, na przypadkowej konfiguracji.
 Z tego samego powodu obie strony kazdej pary toggle (w tym `domofon_cnn_mem_cdc`)
 resetuja sie razem albo wcale. Regresja na to: `sim/tb_domofon_cnn_soft_reset.sv`.
 
-Bit 3, a nie wolny bit 2, bo bit 2 oznaczal `bgr_order` w starszych buildach
-sterownika. Obrazy FPGA i bootloadery sa archiwizowane osobno i laczone
-dowolnie (`GHRD/scripts/fpgaimg.sh`), wiec stary binarny sterownik przeciwko
-temu bitstreamowi to kombinacja, ktora sie zdarzy.
+Bit 8, bo **kazdy nizszy bit ma przeszlosc**: bit 2 oznaczal `bgr_order`,
+bit 3 `gray input`, oba wycofane wraz z potokiem pikselowym v2. Reset siedzial
+na bicie 3 przez dokladnie jeden commit, dopoki nie zawisla
+`tb_domofon_edge_accel_gray` -- jej `configure()` nadal ustawia bit 3 dla
+trybu gray, wiec kazda konfiguracja po cichu resetowala akcelerator. Obrazy
+FPGA i bootloadery sa archiwizowane osobno i laczone dowolnie
+(`GHRD/scripts/fpgaimg.sh`), wiec binarka sprzed v2 przeciwko temu
+bitstreamowi to kombinacja, ktora sie zdarzy. Bitowi 8 nigdy nic nie
+przypisano.
+
+Dodatkowo `0xe4` `HOUGH_QUEUE_DROPPED` (R): kandydaci odrzuceni przez kolejke
+przed voterem w wariancie x4. Osobno od `HOUGH_DROPPED_COUNT`, bo lekarstwo
+jest inne -- tamto oznacza FIFO votera albo limit glosow, to oznacza cztery
+pasy wyprzedzajace drenaz jeden-na-takt.
 
 ## Obliczenia po stronie CPU
 
