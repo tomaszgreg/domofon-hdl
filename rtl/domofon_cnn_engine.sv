@@ -210,6 +210,24 @@ module domofon_cnn_engine #(
     // silently corrupt output -- so the margin is deliberately generous.
     wire          of_room  = ((of_wr - of_rd) < 8'(OfDepth - 4));
 
+    // Write batching. The port arbitration below used to take a write the
+    // moment one existed, which turned every isolated write into TWO bus
+    // turnarounds -- 458ns of the 229ns-a-piece penalty for a 32B write that
+    // the board cost model measures at ~0 on its own. That is how writes end
+    // up costing 5% of engine time while turnarounds cost 10%.
+    //
+    // So hold writes until a run is worth starting, then drain the whole run.
+    // Three things force a drain regardless, and between them there is no way
+    // to sit on a partial batch forever:
+    //   - the FIFO is filling (of_room), which would stall the producer
+    //   - no read is pending (!rd_req), i.e. the port would idle anyway
+    //   - a run already started (wr_run), which finishes what it began
+    // The layer barrier needs no special case: it waits on of_empty with
+    // rd_req low, so !rd_req releases the batch.
+    localparam int OF_BATCH = 16;   // 8x margin to OfDepth's 128
+    logic         wr_run;
+    wire [7:0]    of_level = of_wr - of_rd;
+
     // expander -> output FIFO handoff (the FIFO is written in the collect
     // block; a second driver there would be a multi-driver error)
     logic        xp_push;
@@ -567,6 +585,9 @@ module domofon_cnn_engine #(
     // unconditionally in the states that stream).
     // ------------------------------------------------------------------
     logic        rd_req;         // level from FSM
+    // Batch-release condition, here rather than beside OF_BATCH because it
+    // needs rd_req, which is declared at this point.
+    wire         of_drain = (of_level >= 8'(OF_BATCH)) || !rd_req || !of_room;
     logic [31:0] rd_addr;
     logic        rd_inflight;
     logic        rd_done;        // 1-cycle pulse with rd_data valid
@@ -595,6 +616,7 @@ module domofon_cnn_engine #(
         if (!rst_n) begin
             req_valid <= 1'b0;
             req_write <= 1'b0;
+            wr_run    <= 1'b0;
             rd_inflight <= 1'b0;
             rd_done <= 1'b0;
             of_rd <= '0;
@@ -638,10 +660,13 @@ module domofon_cnn_engine #(
                 str_issue_cnt <= str_issue_cnt + 12'd1;
             end
             if (!str_active && !rd_stream_start && (!req_valid || req_ready)) begin
-                // port free next cycle: pick next op (writes first)
-                if (!of_empty) begin
+                // port free next cycle. Writes still win when they go, but
+                // they go in runs now rather than one at a time.
+                if (of_empty) wr_run <= 1'b0;
+                if (!of_empty && (wr_run || of_drain)) begin
                     req_valid <= 1'b1;
                     req_write <= 1'b1;
+                    wr_run    <= 1'b1;
                     req_addr  <= of_addr[of_rd[6:0]];
                     req_wdata <= of_data[of_rd[6:0]];
                     req_wstrb <= of_strb[of_rd[6:0]];
