@@ -103,12 +103,17 @@ module domofon_hough_voter (
   // admitted votes from 17,512 to 5,599, purely because the voter ran out of
   // frame to sweep in.
   //
-  // 9 divides 45, which 10 does not. At 5 clocks a candidate the worst load
-  // measured on the board (66,992 candidates) drains in 3.35ms against a
-  // 5.18ms pixel pass, so the sweep hides under it completely; at 9 clocks
-  // the same load needed 6.03ms and did not.
-  localparam int NLanes       = 9;
-  localparam int ThetaPerLane = 5;
+  // 9 lanes (5 clocks) recovered half of it -- median segments 13 -> 16
+  // against a 19 baseline, measured over two whole source loops -- and 15
+  // lanes takes the sweep to 3 clocks, which is where the arithmetic says the
+  // gap closes: admitted votes were still 2x below baseline at 5 clocks.
+  //
+  // 15 divides 45; it also lands the sub-bank back on the depth this code was
+  // originally tuned for. 3 thetas a lane is 3*1102 = 3306 words, which
+  // rounds to 4096 exactly as the old 3-way split did, so the accumulator
+  // costs the same block RAM at 15 lanes as it did at 5.
+  localparam int NLanes       = 15;
+  localparam int ThetaPerLane = 3;
   localparam int RhoBias      = 2203;   // ceil(hypot(1920,1080)), keeps rho_biased >= 0
   localparam int RhoBins      = 1102;   // 4px bins: rho_bin = rho_biased>>2 in [0,1101]
   localparam int BankDepth    = ThetaPerLane * RhoBins; // 9918
@@ -127,9 +132,9 @@ module domofon_hough_voter (
   // and the pair (t/3, (t%3)*RhoBins+rho) enumerate in the same order, so
   // the dump still emits bins theta-major and the host's decode is
   // unchanged.
-  // One sub-bank now: a lane holds 5 thetas, so 5*1102 = 5510 words rounds to
-  // 8192, wasting 33%. Splitting five ways would round 1102 to 2048 and waste
-  // 46% -- the trick that paid at 9 thetas a lane costs at 5.
+  // One sub-bank: a lane holds 3 thetas, so 3*1102 = 3306 words rounds to
+  // 4096 -- the same shape the original 3-way split produced at 9 thetas a
+  // lane, reached now by having fewer thetas rather than by splitting them.
   localparam int SubBanks     = 1;
   localparam int ThetaPerSub  = ThetaPerLane / SubBanks; // 3
   localparam int SubDepth     = ThetaPerSub * RhoBins;   // 3306
