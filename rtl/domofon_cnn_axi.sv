@@ -15,7 +15,19 @@
 `default_nettype none
 
 module domofon_cnn_axi #(
-    parameter int PF_LEN = 16,     // prefetch burst beats (16 x 32B = 512B)
+    // 32 beats (1KB), was 16. The stall this attacks is at the BURST
+    // BOUNDARY: ar_busy blocks a fresh AR until the current burst's RLAST, so
+    // every time the FIFO drains the engine eats the full memory latency
+    // again. Doubling the burst halves how often that happens.
+    //
+    // Why this and not multi-outstanding reads: same target, far less risk on
+    // a path where a bug returns wrong inference results silently rather than
+    // failing. Writes already pipeline to MaxWr and cost ~0; reads allow one
+    // burst and cost 24% of engine time, on a port at 12% of its ceiling --
+    // so the headroom is latency, and a longer burst spends it directly.
+    //
+    // 32 x 32B = 1KB, well inside AXI4's 256-beat limit.
+    parameter int PF_LEN = 32,
     parameter int MaxWr  = 8
 ) (
     input  wire          clk,
@@ -119,8 +131,14 @@ module domofon_cnn_axi #(
     // ------------------------------------------------------------------
     // read prefetch FIFO
     // ------------------------------------------------------------------
+    // Pointer width follows PF_LEN instead of being a literal 5 with a [3:0]
+    // index. It was pinned to 16 beats in four places, so PF_LEN could not
+    // actually be swept -- and the read path is where 24% of engine time
+    // goes, on a memory port running at 12% of its ceiling, so sweeping it is
+    // exactly the experiment worth being able to run.
+    localparam int PF_AW = $clog2(PF_LEN);
     logic [255:0] pf_data [PF_LEN];
-    logic [4:0]   pf_wr, pf_rd;
+    logic [PF_AW:0] pf_wr, pf_rd;
     logic [31:0]  pf_addr;         // address of FIFO head (pf_rd entry)
     logic         ar_busy;         // burst issued, beats pending
     logic         single_pending;  // non-seq single read awaiting data
@@ -186,8 +204,8 @@ module domofon_cnn_axi #(
                     first_pending <= 1'b0;
                     if (m_axi_rlast) ar_busy <= 1'b0;
                 end else begin
-                    pf_data[pf_wr[3:0]] <= m_axi_rdata;
-                    pf_wr <= pf_wr + 5'd1;
+                    pf_data[pf_wr[PF_AW-1:0]] <= m_axi_rdata;
+                    pf_wr <= pf_wr + 1'b1;
                     if (m_axi_rlast) ar_busy <= 1'b0;
                 end
             end
@@ -199,8 +217,8 @@ module domofon_cnn_axi #(
             if (req_valid && req_ready && !req_write) begin
                 if (rd_hit) begin
                     resp_valid <= 1'b1;
-                    resp_data  <= pf_data[pf_rd[3:0]];
-                    pf_rd <= pf_rd + 5'd1;
+                    resp_data  <= pf_data[pf_rd[PF_AW-1:0]];
+                    pf_rd <= pf_rd + 1'b1;
                     pf_addr <= pf_addr + 32'd32;
                 end else begin
                     // !ar_busy guaranteed by req_ready: flush + fresh transfer
