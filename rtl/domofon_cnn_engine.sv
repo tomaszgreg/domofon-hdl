@@ -216,6 +216,20 @@ module domofon_cnn_engine #(
     // the board cost model measures at ~0 on its own. That is how writes end
     // up costing 5% of engine time while turnarounds cost 10%.
     //
+    // MEASURED NULL RESULT (2026-08-15): this bought nothing. SFace 52.51 ->
+    // 52.53ms and YuNet's engine 52.3 -> 52.3ms on the board, i.e. inside
+    // noise, against a cost-model estimate of ~5ms. The reason is that
+    // !rd_req is almost always true when writes are queued -- the engine
+    // already alternates compute-and-store phases with read phases, so writes
+    // were leaving in runs before this existed and the condition below is
+    // satisfied on arrival.
+    //
+    // Kept because it is correct, bounded and costs nothing, and it removes a
+    // pathology that simply does not arise in these two networks. Do NOT read
+    // it as "writes are batched now" and build on that: the 10% the cost
+    // model attributes to turnarounds comes from the read/write structure of
+    // a layer, not from this arbitration, and no arbitration tweak reaches it.
+    //
     // So hold writes until a run is worth starting, then drain the whole run.
     // Three things force a drain regardless, and between them there is no way
     // to sit on a partial batch forever:
