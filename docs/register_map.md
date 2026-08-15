@@ -86,7 +86,15 @@ FPGA i bootloadery sa archiwizowane osobno i laczone dowolnie
 bitstreamowi to kombinacja, ktora sie zdarzy. Bitowi 8 nigdy nic nie
 przypisano.
 
-Dodatkowo `0xe4` `HOUGH_QUEUE_DROPPED` (R): kandydaci odrzuceni przez kolejke
+**Wykrywanie: `FPGA_CAPS` bit 9** (`CAP_BIT_SOFT_RESET`). Nie podbicie
+`IFACE_VERSION` -- reset to nowy bit w istniejacym rejestrze i nowy rejestr,
+wiec zaden istniejacy nie zmienil znaczenia ani adresu, a stary host dziala z
+ta tkanina bez zmian. Podbicie wersji kazaloby mu ja odrzucic bez powodu.
+Kierunek, ktory NAPRAWDE wymaga oslony, jest odwrotny: nowy sterownik na
+starej tkaninie pisze bit 8 i czyta 0xe4, a tam oba sa po cichu niczym --
+dlatego `ResetFabric()` testuje bit zdolnosci, zamiast zakladac.
+
+Dodatkowo `0xe4` `HOUGH_QUEUE_DROPPED` (R, `FPGA_CAPS` bit 10): kandydaci odrzuceni przez kolejke
 przed voterem w wariancie x4. Osobno od `HOUGH_DROPPED_COUNT`, bo lekarstwo
 jest inne -- tamto oznacza FIFO votera albo limit glosow, to oznacza cztery
 pasy wyprzedzajace drenaz jeden-na-takt.

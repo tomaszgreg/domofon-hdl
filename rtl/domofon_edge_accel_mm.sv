@@ -344,6 +344,21 @@ module domofon_edge_accel_mm #(
   localparam int CAP_BIT_PREPROC        = 8;  // ADDR_PREPROC_*: I420 -> BGR,
                                               // 3:1 area reduction and int8
                                               // quantisation in fabric
+  // Both added 2026-08-15 and both are CAP bits rather than an IFACE_VERSION
+  // bump, per the rule above: neither changes an existing register's meaning
+  // or address, so an old host runs against this fabric unchanged. The bump
+  // would only make every existing host refuse a bitstream it is compatible
+  // with.
+  //
+  // The direction that DOES need guarding is the other one -- a new driver
+  // against an old fabric writes CONTROL bit 8 and reads 0xe4, and both are
+  // silently nothing there. That is exactly what testing the bit prevents.
+  localparam int CAP_BIT_SOFT_RESET     = 9;  // CONTROL bit8 quiesces the CNN
+                                              // engine (drain, then reset both
+                                              // its clock domains)
+  localparam int CAP_BIT_HOUGH_QUEUE    = 10; // ADDR_HOUGH_QUEUE_DROPPED and
+                                              // the pre-voter candidate queue
+                                              // of the 4 px/clock wrapper
 
   localparam logic [31:0] FPGA_CAPS =
         (32'd1 << CAP_BIT_CNN_ENGINE)
@@ -354,7 +369,9 @@ module domofon_edge_accel_mm #(
       | (32'd1 << CAP_BIT_CNN_UPLOAD_DMA)
       | (32'd1 << CAP_BIT_CNN_DMA_STRIDE)
       | (32'd1 << CAP_BIT_CNN_EXPAND_ANY)
-      | (32'd1 << CAP_BIT_PREPROC);
+      | (32'd1 << CAP_BIT_PREPROC)
+      | (32'd1 << CAP_BIT_SOFT_RESET)
+      | (32'd1 << CAP_BIT_HOUGH_QUEUE);
 
   wire cnn_dma_start = avs_write && (avs_address == ADDR_CNN_DMA_CTRL) && avs_writedata[0];
   wire rack_edge = rack_sync[2] ^ rack_sync[1];
