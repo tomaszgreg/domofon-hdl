@@ -73,7 +73,100 @@ module tb_domofon_cnn_engine_yunet;
     logic [255:0] resp_data;
     logic         mem_wr_idle;
 
-    domofon_cnn_engine dut (
+  
+  // ---- instrumentacja: gdzie naprawde stoi silnik -------------------------
+  // Cel: rozstrzygnac PRZED buildem, czy drenaz requantyzacji jest jeszcze
+  // sufitem po prefetchu 32. Model kosztu przewidzial czas na plytce z 5%
+  // bledem dwukrotnie, wiec cykle stad x 5,24 ns to wiarygodna prognoza.
+  longint unsigned c_total, c_dw_drain, c_dw_block, c_pw_drain;
+  longint unsigned c_rd_single, c_rd_burst, c_rd_hit, c_wr;
+  longint unsigned c_pw_busy, c_pw_work, c_dw_busy, c_idle;
+  // Histogram stanow w taktach, w ktorych NIC nie liczy -- 19,9% calosci,
+  // ~10,4 ms z 52,3. To najwiekszy pojedynczy bucket i nie wiadomo, co w nim
+  // jest, dopoki sie go nie rozbije.
+  longint unsigned c_idle_st [64];
+  // Odczyty wg celu: wagi (blob) czy aktywacje (bufA/bufB). Rozstrzyga, czy
+  // wyprzedzajace ladowanie wag ma w co uderzyc.
+  longint unsigned c_rd_blob, c_rd_act, c_rd_other, c_replay;
+  // DW: ile cykli na kafel-piksel i z czego sie sklada. Dokumentacja mowi
+  // 6 taktow liczenia i 8 drenazu, wiec sufitem ma byc drenaz -- ale to
+  // twierdzenie sprzed prefetcha i nigdy nie bylo policzone.
+  longint unsigned c_dw_tiles, c_dw_drain_only, c_dw_comp_only, c_dw_both;
+  always @(posedge clk) if (rst_n) begin
+    c_total++;
+    if (dut.u_dw.drain_busy) c_dw_drain++;
+    // Wykorzystanie tablicy PW: ile taktow, w ktorych PW jest zajety, faktycznie
+    // karmi pasy MAC. To jest ta liczba, ktora ma byc 10,7% -- i jesli jest,
+    // to tu leza kilkanascie ms, a nie dwa.
+    if (dut.u_pw.busy)     c_pw_busy++;
+    if (dut.u_pw.s1_valid) c_pw_work++;
+    if (dut.u_dw.busy)     c_dw_busy++;
+    if (dut.u_dw.pixel_acc_done) c_dw_tiles++;
+    if (dut.u_dw.busy) begin
+      if (dut.u_dw.drain_busy && dut.u_dw.lane_acc_final[0])      c_dw_both++;
+      else if (dut.u_dw.drain_busy)                               c_dw_drain_only++;
+      else                                                        c_dw_comp_only++;
+    end
+    if (!dut.u_pw.busy && !dut.u_dw.busy) begin
+      c_idle++;
+      c_idle_st[dut.state]++;
+    end
+    if (dut.state == dut.P_W_REPLAY) c_replay++;
+    if (dut.req_valid && dut.req_ready && !dut.req_write) begin
+      if (dut.req_addr >= dut.cfg_blob_base &&
+          dut.req_addr <  dut.cfg_blob_base + 32'd4194304)      c_rd_blob++;
+      else if ((dut.req_addr >= dut.cfg_bufa && dut.req_addr < dut.cfg_bufa + 32'd8388608) ||
+               (dut.req_addr >= dut.cfg_bufb && dut.req_addr < dut.cfg_bufb + 32'd8388608))
+                                                                c_rd_act++;
+      else                                                      c_rd_other++;
+    end
+    // dokladnie warunek z linii 662 dw_core: potok stoi PRZEZ drenaz
+    if (dut.u_dw.drain_busy && (dut.u_dw.acc_rd_buf == dut.u_dw.acc_wr_buf))
+      c_dw_block++;
+    // ruch na porcie pamieci, rozdzielony wg tego, co go generuje
+    if (dut.req_valid && dut.req_ready) begin
+      if (dut.req_write) c_wr++;
+      else if (dut.str_active) c_rd_burst++;
+      else c_rd_single++;
+    end
+  end
+  final begin
+    $display("INSTR total=%0d", c_total);
+    $display("INSTR dw_drain=%0d (%0.1f%%)", c_dw_drain, 100.0*c_dw_drain/c_total);
+    $display("INSTR dw_block=%0d (%0.1f%%)", c_dw_block, 100.0*c_dw_block/c_total);
+    $display("INSTR rd_burst=%0d rd_single=%0d wr=%0d", c_rd_burst, c_rd_single, c_wr);
+    $display("INSTR pw_busy=%0d (%0.1f%%)  pw_work=%0d (%0.1f%% calosci)",
+             c_pw_busy, 100.0*c_pw_busy/c_total, c_pw_work, 100.0*c_pw_work/c_total);
+    if (c_pw_busy > 0)
+      $display("INSTR WYKORZYSTANIE TABLICY PW: %0.1f%% (work/busy)",
+               100.0*c_pw_work/c_pw_busy);
+    $display("INSTR dw_busy=%0d (%0.1f%%)  oba bezczynne=%0d (%0.1f%%)",
+             c_dw_busy, 100.0*c_dw_busy/c_total, c_idle, 100.0*c_idle/c_total);
+    if (c_rd_single + c_rd_burst > 0)
+      $display("INSTR odczyty: blob=%0d (%0.1f%%)  aktywacje=%0d (%0.1f%%)  inne=%0d",
+             c_rd_blob, 100.0*c_rd_blob/(c_rd_blob+c_rd_act+c_rd_other),
+             c_rd_act,  100.0*c_rd_act /(c_rd_blob+c_rd_act+c_rd_other), c_rd_other);
+    $display("INSTR P_W_REPLAY (wagi z cache): %0d taktow (%0.1f%%)",
+             c_replay, 100.0*c_replay/c_total);
+    if (c_dw_tiles > 0) begin
+      $display("INSTR DW: kafli=%0d  cykli/kafel=%0.1f", c_dw_tiles,
+               1.0*c_dw_busy/c_dw_tiles);
+      $display("INSTR DW: sam drenaz=%0d (%0.1f%% DW)  samo liczenie=%0d (%0.1f%%)  oba=%0d (%0.1f%%)",
+               c_dw_drain_only, 100.0*c_dw_drain_only/c_dw_busy,
+               c_dw_comp_only,  100.0*c_dw_comp_only/c_dw_busy,
+               c_dw_both,       100.0*c_dw_both/c_dw_busy);
+    end
+    $display("INSTR --- rozklad taktow BEZCZYNNYCH po stanie ---");
+    for (int st = 0; st < 64; st++)
+      if (c_idle_st[st] * 200 > c_idle)   // pokaz stany >0,5% bezczynnosci
+        $display("INSTR   stan %0d: %0d (%0.1f%% bezczynnosci, %0.1f%% calosci)",
+                 st, c_idle_st[st], 100.0*c_idle_st[st]/c_idle,
+                 100.0*c_idle_st[st]/c_total);
+    $display("INSTR udzial odczytow pojedynczych: %0.1f%%",
+               100.0*c_rd_single/(c_rd_single + c_rd_burst));
+  end
+
+  domofon_cnn_engine dut (
         .clk(clk), .rst_n(rst_n),
         .cfg_blob_base(cfg_blob_base),
         .cfg_bufa(cfg_bufa), .cfg_bufb(cfg_bufb),
@@ -152,11 +245,13 @@ module tb_domofon_cnn_engine_yunet;
     end
 
     task automatic dump_layer_traffic();
-        $display("\nna warstwe: nr cykle odczyty zapisy zwroty");
+        // kind dopisany, bo bez niego nie da sie wytlumaczyc, dlaczego warstwy
+        // 1 i 2 maja identyczny ruch (61k/61k) i 3840 wobec 382 zwrotow.
+        $display("\nna warstwe: nr kind cykle odczyty zapisy zwroty");
         for (int i = 0; i < 64; i++)
             if (l_cyc[i] > 0)
-                $display("WARSTWA %0d %0d %0d %0d %0d",
-                         i, l_cyc[i], l_rd[i], l_wr[i], l_turn[i]);
+                $display("WARSTWA %0d %0d %0d %0d %0d %0d",
+                         i, desc_field(i, 0), l_cyc[i], l_rd[i], l_wr[i], l_turn[i]);
     endtask
     task automatic dump_traffic();
         $display("\nruch DDR: odczyty %0d slow (%0d B), zapisy %0d slow (%0d B), razem %0d B",
