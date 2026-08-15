@@ -95,8 +95,20 @@ module domofon_hough_voter (
 );
 
   localparam int NTheta       = 45;
-  localparam int NLanes       = 5;
-  localparam int ThetaPerLane = 9;
+  // 9 lanes, not 5, since 2026-08-15. The sweep costs NTheta/NLanes clocks
+  // per candidate, so 5 lanes meant 9 -- fine while the pixel core walked one
+  // pixel per clock and the frame lasted 21ms, unworkable once it walks four
+  // and the frame lasts 5.2ms. Measured with 5 lanes against the 4 px/clock
+  // fabric: the median line segments found per frame fell from 19 to 13 and
+  // admitted votes from 17,512 to 5,599, purely because the voter ran out of
+  // frame to sweep in.
+  //
+  // 9 divides 45, which 10 does not. At 5 clocks a candidate the worst load
+  // measured on the board (66,992 candidates) drains in 3.35ms against a
+  // 5.18ms pixel pass, so the sweep hides under it completely; at 9 clocks
+  // the same load needed 6.03ms and did not.
+  localparam int NLanes       = 9;
+  localparam int ThetaPerLane = 5;
   localparam int RhoBias      = 2203;   // ceil(hypot(1920,1080)), keeps rho_biased >= 0
   localparam int RhoBins      = 1102;   // 4px bins: rho_bin = rho_biased>>2 in [0,1101]
   localparam int BankDepth    = ThetaPerLane * RhoBins; // 9918
@@ -115,10 +127,15 @@ module domofon_hough_voter (
   // and the pair (t/3, (t%3)*RhoBins+rho) enumerate in the same order, so
   // the dump still emits bins theta-major and the host's decode is
   // unchanged.
-  localparam int SubBanks     = 3;
+  // One sub-bank now: a lane holds 5 thetas, so 5*1102 = 5510 words rounds to
+  // 8192, wasting 33%. Splitting five ways would round 1102 to 2048 and waste
+  // 46% -- the trick that paid at 9 thetas a lane costs at 5.
+  localparam int SubBanks     = 1;
   localparam int ThetaPerSub  = ThetaPerLane / SubBanks; // 3
   localparam int SubDepth     = ThetaPerSub * RhoBins;   // 3306
   localparam int SubAW        = $clog2(SubDepth);        // 12
+  localparam int SubW         = (SubBanks > 1) ? $clog2(SubBanks) : 1;
+  localparam int RemW         = $clog2(ThetaPerSub);
   localparam int DumpWords    = (NTheta * RhoBins) / 2; // 24795 (49590 bins, even)
 
   // Q1.14 cos/sin, 45 entries at 4-degree steps (0..176), Python-generated.
@@ -218,7 +235,7 @@ module domofon_hough_voter (
 
   // --- Sweep control: one pixel per 9-cycle theta sweep, lanes in lockstep ---
   logic        sweep_active;
-  logic [3:0]  sweep_t;      // 0..8
+  logic [3:0]  sweep_t;      // 0..4 (was 0..8 at 5 lanes)
   logic [15:0] cur_x, cur_y;
 
   // Hits-mode capture + serializer
@@ -244,26 +261,34 @@ module domofon_hough_voter (
   logic signed [31:0] py_s1 [0:NLanes-1];
   logic [13:0]        rho_biased_s2 [0:NLanes-1];
   logic [SubAW-1:0]   addr_s2 [0:NLanes-1];
-  logic [1:0]         sub_s2  [0:NLanes-1];
+  logic [SubW-1:0]    sub_s2  [0:NLanes-1];
   logic [15:0]        bank_q [0:NLanes-1];
 
   // t_s1 split into (which sub-bank, which theta inside it). Written out as
   // a case rather than /3 and %3: a divider here would put runtime index
   // arithmetic straight into the address path, which is the shape this
   // codebase has already lost timing to elsewhere.
-  logic [1:0] t_sub_s1, t_rem_s1;
+  // Was a hand-written case table for theta 0..8 with SubBanks=3 baked into
+  // every entry -- theta 3 mapped to sub-bank 1, and with one sub-bank that
+  // bank does not exist, so those votes landed nowhere. tb_domofon_hough_voter
+  // caught it as a single missing bin (3861: theta=3 rho_bin=555), which is
+  // the whole reason that bench dumps every bin instead of spot-checking.
+  //
+  // Generated from the parameters now. Still a table, not a divide: the
+  // comment above is right that arithmetic in the address path is what this
+  // codebase has lost timing to, and a constant-folded lookup keeps that
+  // property while surviving a change of lane count.
+  logic [SubW-1:0] t_sub_s1;
+  logic [RemW-1:0] t_rem_s1;
   always_comb begin
-    unique case (t_s1)
-      4'd0: begin t_sub_s1 = 2'd0; t_rem_s1 = 2'd0; end
-      4'd1: begin t_sub_s1 = 2'd0; t_rem_s1 = 2'd1; end
-      4'd2: begin t_sub_s1 = 2'd0; t_rem_s1 = 2'd2; end
-      4'd3: begin t_sub_s1 = 2'd1; t_rem_s1 = 2'd0; end
-      4'd4: begin t_sub_s1 = 2'd1; t_rem_s1 = 2'd1; end
-      4'd5: begin t_sub_s1 = 2'd1; t_rem_s1 = 2'd2; end
-      4'd6: begin t_sub_s1 = 2'd2; t_rem_s1 = 2'd0; end
-      4'd7: begin t_sub_s1 = 2'd2; t_rem_s1 = 2'd1; end
-      default: begin t_sub_s1 = 2'd2; t_rem_s1 = 2'd2; end
-    endcase
+    t_sub_s1 = '0;
+    t_rem_s1 = '0;
+    for (int tt = 0; tt < ThetaPerLane; tt++) begin
+      if (int'(t_s1) == tt) begin
+        t_sub_s1 = SubW'(tt / ThetaPerSub);
+        t_rem_s1 = RemW'(tt % ThetaPerSub);
+      end
+    end
   end
 
   // INIT/CLEAR sweep and DUMP readout controls. Clearing now walks one
@@ -273,10 +298,14 @@ module domofon_hough_voter (
 
   typedef enum logic [1:0] { DP_ISSUE, DP_CAPTURE, DP_FINISH } dphase_t;
   dphase_t           dphase;
-  logic [2:0]        dump_lane;   // 0..4
-  logic [1:0]       dump_sub;    // 0..2, thetas 3s..3s+2 of the lane
+  // LaneW, not a literal 3: at 5 lanes three bits fitted by luck, and at 9
+  // dump_lane wrapped at 8 so dump_at_last_bin never fired and the dump hung
+  // forever. Caught by tb_domofon_hough_voter timing out.
+  localparam int LaneW = $clog2(NLanes);
+  logic [LaneW-1:0]  dump_lane;   // 0..NLanes-1
+  logic [1:0]       dump_sub;    // always 0 now that SubBanks is 1
   logic [SubAW-1:0] dump_off;    // 0..3305 within the sub-bank
-  logic [2:0]       dcl_lane;    // lane/address of the bin being captured/cleared
+  logic [LaneW-1:0] dcl_lane;    // lane/address of the bin being captured/cleared
   logic [1:0]       dcl_sub;
   logic [SubAW-1:0] dcl_off;
   logic             dump_clear;  // pulse: zero (dcl_sub, dcl_off) in dcl_lane this cycle
@@ -356,7 +385,7 @@ module domofon_hough_voter (
           wsub  = 2'd0;      // ignored: clearing writes every sub-bank
           wdata = 16'h0;
         end else if (state == ST_DUMP) begin
-          wen   = dump_clear && (3'(gl) == dcl_lane);
+          wen   = dump_clear && (LaneW'(gl) == dcl_lane);
           waddr = dcl_off;
           wsub  = dcl_sub;
           wdata = 16'h0;
@@ -417,7 +446,7 @@ module domofon_hough_voter (
   // --- Main sequential control ---
   logic [1:0] drain_cnt;
   wire out_free = !ast_hough_valid || ast_hough_ready;
-  wire dump_at_last_bin = (dump_lane == 3'(NLanes - 1)) &&
+  wire dump_at_last_bin = (dump_lane == LaneW'(NLanes - 1)) &&
                           (dump_sub == 2'(SubBanks - 1)) &&
                           (dump_off == SubAW'(SubDepth - 1));
 
@@ -440,10 +469,10 @@ module domofon_hough_voter (
       hit_count    <= 32'h0;
       drain_cnt    <= 2'h0;
       dphase       <= DP_ISSUE;
-      dump_lane    <= 3'h0;
+      dump_lane    <= '0;
       dump_sub     <= 2'h0;
       dump_off     <= '0;
-      dcl_lane     <= 3'h0;
+      dcl_lane     <= '0;
       dcl_sub      <= 2'h0;
       dcl_off      <= '0;
       dump_clear   <= 1'b0;
@@ -569,7 +598,7 @@ module domofon_hough_voter (
             if (mode_dump) begin
               state <= ST_DUMP;
               dphase <= DP_ISSUE;
-              dump_lane <= 3'h0;
+              dump_lane <= '0;
               dump_sub  <= 2'h0;
               dump_off  <= '0;
               dump_have_lo <= 1'b0;
@@ -635,7 +664,7 @@ module domofon_hough_voter (
                   dump_off <= '0;
                   if (dump_sub == 2'(SubBanks - 1)) begin
                     dump_sub  <= 2'd0;
-                    dump_lane <= dump_lane + 3'd1;
+                    dump_lane <= dump_lane + 1'b1;
                   end else begin
                     dump_sub <= dump_sub + 2'd1;
                   end
