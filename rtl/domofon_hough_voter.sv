@@ -185,7 +185,28 @@ module domofon_hough_voter (
   wire budget_ok = (votes_issued < cfg_max_votes);
   wire push_edge = cfg_enable && filter_valid && edge_flag;
   wire push_ok   = push_edge && accepting_pixels && !fifo_full && budget_ok;
-  assign cand_ready = accepting_pixels && !fifo_full && budget_ok;
+  // cand_ready NIE patrzy na budzet -- i to jest istota poprawki.
+  //
+  // fifo_full to prawdziwe wstrzymanie: FIFO samo sie oprozznia, wiec sygnal
+  // wraca. Budzet nie wraca nigdy w obrebie klatki, wiec wpiety tutaj zamykal
+  // odbior kandydatow do jej konca. A kolejka w domofon_edge_stream_wrapper_x4
+  // oprozznia sie WYLACZNIE przez cand_ready i dopiero jej oproznienie zapala
+  // pipeline_done, ktore jest jedynym sygnalem konca klatki dla votera. Bez
+  // niego voter nie wchodzi w ST_DRAIN, nie robi zrzutu akumulatora, a host
+  // czeka na strumien, ktory nie nadejdzie -- "dma_hough_write dispatcher
+  // timed out", klatka 1000 ms zamiast 80, kontrola telefonu zamknieta na
+  // glucho i autoryzacja niemozliwa.
+  //
+  // Zmierzone na plytce 16 sierpnia 2026, klawiatura przed kamera:
+  // hits=4185000 przy progu 93000 (4185000/45 = dokladnie 93000 kandydatow),
+  // 9-15 tysiecy kandydatow zostawalo w kolejce, accel_status=0x1 przez caly
+  // czas. Kazda klatka, bez wyjatku.
+  //
+  // Po zmianie kandydaci ponad budzet sa nadal ODBIERANI z kolejki, tylko nie
+  // trafiaja do FIFO -- push_ok wyzej dalej pilnuje budzetu, a dropped_count
+  // je liczy. Budzet chroni akumulator przed przesyceniem i to sie nie zmienia;
+  // przestaje jedynie blokowac przeplyw.
+  assign cand_ready = accepting_pixels && !fifo_full;
 
   always_ff @(posedge clk or negedge rst_n) begin
     if (!rst_n) begin
