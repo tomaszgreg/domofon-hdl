@@ -94,6 +94,41 @@ niczego -- uruchamia `qsys-script`, ktory tworzy definicje systemu w
 `golden_top.qsf` w GHRD wskazuje na cztery `.qip` z tego katalogu sciezka
 bezwzgledna, wiec **regeneracja musi sie odbyc przed budowa GHRD**.
 
+## build/platform: dwa podsystemy, ktorych nikt nie wersjonuje
+
+`build/` jest w `.gitignore`, a `golden_top.qsf` czyta stamtad osiem `.qip`
+sciezkami bezwzglednymi. Swiezy klon musi wiec odtworzyc ten katalog:
+
+```bash
+bash scripts/regen_platform.sh       # ~4 min, przed budowa GHRD
+```
+
+Zmierzone 17 sierpnia 2026: po skasowaniu `build/platform` i tym skrypcie
+pelna kompilacja GHRD dala **40 349 ALM** i zegary **111,11 / 200,28 /
+322,58 MHz** -- zgodnie z punktem odniesienia co do cyfry.
+
+Skrypt odtwarza **dwa** podsystemy, nie trzy. Podsystem brzegowy jest martwy:
+`golden_top.qsf` nie odwoluje sie do niego ani razu, jego odcisk listy portow
+pochodzi sprzed CNN, preprocesora i Hougha, a jego obecnosc powoduje, ze
+akcelerator generuje sie pod cudza sciezka i kompilacja pada na `Instance
+soc_inst|domofon_dma|accel instantiates undefined entity`. Szczegoly w
+naglowku skryptu -- razem z powodem, dla ktorego `build/platform` **nie moze**
+znalezc sie w `--search-path`.
+
+## Gdzie ladują wytwory i czy da sie to przestawic
+
+Ida **obok pliku zrodlowego** `.qsys`/`.ip` i nie ma na to flagi:
+`qsys-generate` jej nie posiada, a przypisania projektu
+`ENABLE_GENERATION_OUTPUT_DIRECTORY` / `GENERATION_OUTPUT_DIRECTORY`
+(istnieja w `libda_flng_tcl.so`, w zadnym pliku tekstowym instalacji ich nie
+ma) sprawdzone 17 sierpnia 2026 **nie zadzialaly** -- wytwory wyladowaly tam
+gdzie zwykle, bez potwierdzenia i bez skargi w logu.
+
+Dzwignia jest wiec polozenie **zrodel**. Zmierzone tego samego dnia: `.ip`
+skopiowany do `build/` generuje sie w `build/`, a powstaly `.qip` odwoluje sie
+wylacznie wzglednie (10 odwolan przez `$::quartus(qip_path)`, zero sciezek
+bezwzglednych) -- czyli wytwory sa przenosne.
+
 ## Trzy pulapki, ktore kosztowaly najwiecej
 
 **Arytmetyka w indeksie tablicy zabija wnioskowanie M20K.** Bufory bankowe
