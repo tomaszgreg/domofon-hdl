@@ -12,3 +12,13 @@ output_files/
 *.pof
 *.sta.rpt
 build/yunet/
+
+# Wytwory instancji IP kontrolera LPDDR4B. Zrodlami sa cztery pliki .ip i
+# EMIF_Qsys_reference.qsys lezace plasko w tym katalogu; reszta -- 209 plikow
+# Verilogu, .qip, .cmp, .sdc, .vhd i katalogow synth -- powstaje ze skryptu
+# scripts/regen_lpddr4b_ip.sh. Czesc z nich (.html, .xml, .sopcinfo) zapisuje
+# w sobie bezwzgledna sciezke katalogu generacji, wiec w repozytorium
+# rozjezdzalyby sie u kazdego, kto ma klon w innym miejscu.
+/ip/domofon_lpddr4b_subsys/src/*
+!/ip/domofon_lpddr4b_subsys/src/*.ip
+!/ip/domofon_lpddr4b_subsys/src/*.qsys

@@ -54,7 +54,45 @@ rtl/
   domofon_edge_accel_mm.sv     top Avalon-MM/ST, mapa rejestrow, arbitraz
   domofon_lpddr4b_bringup_master.sv  master AXI4 do weryfikacji drugiego kanalu
   preproc_pkg.sv               stale i funkcje pomocnicze
+scripts/
+  regen_lpddr4b_ip.sh        odtwarza wytwory IP kontrolera LPDDR4B
+  create_quartus_project.tcl generuje projekt Quartus w build/quartus
+  create_edge_subsystem.tcl generuje maly system Platform Designer
+  create_dma_subsystem.tcl generuje akcelerator z mSGDMA read/write
+  quartus_env.sh       dodaje Quartus/Questa 26.1 do PATH
+  run_qsys_edge_subsystem.sh generuje build/platform/domofon_edge_subsystem.qsys
+  run_qsys_dma_subsystem.sh generuje build/platform/domofon_dma_subsystem.qsys
+  run_quartus_analysis.sh Analysis & Elaboration w Quartus
+  run_quartus_compile.sh pelna kompilacja bez GUI
+  run_questa.sh        uruchomienie symulacji w Questa FSE
+  run_verilator.sh      uruchomienie symulacji, jesli Verilator jest dostepny
 ```
+
+## IP kontrolera LPDDR4B: zrodla kontra wytwory
+
+`ip/domofon_lpddr4b_subsys/src` trzyma **piec zrodel** --
+`EMIF_Qsys_reference.qsys` i cztery `.ip`. Pozostale **209 plikow** (Verilog,
+`.qip`, `.cmp`, `.sdc`, `.vhd`, `.hex`, katalogi `synth/`) to wytwory i nie sa
+wersjonowane:
+
+```bash
+bash scripts/regen_lpddr4b_ip.sh      # ~1 min, po klonie
+```
+
+Zmierzone 16 sierpnia 2026 na drzewie zawierajacym tylko te piec zrodel:
+odtworzone **209 z 209**, z czego **197 bit w bit**. Rozniace sie 12 to
+`.html`, `.xml` i `.sopcinfo` -- one zapisuja w sobie **bezwzgledna sciezke
+katalogu generacji**, wiec w repozytorium rozjezdzaja sie u kazdego, kto ma
+klon gdzie indziej. Buildowi nie sa potrzebne: pelna kompilacja GHRD bez nich
+dala 0 bledow i te same 40 349 ALM.
+
+**Uwaga na nazwe skryptu.** `run_qsys_lpddr4b_subsys.sh` **nie** generuje
+niczego -- uruchamia `qsys-script`, ktory tworzy definicje systemu w
+`build/platform`. Generatorem jest `qsys-generate` i wola go dopiero
+`regen_lpddr4b_ip.sh`.
+
+`golden_top.qsf` w GHRD wskazuje na cztery `.qip` z tego katalogu sciezka
+bezwzgledna, wiec **regeneracja musi sie odbyc przed budowa GHRD**.
 
 ## Trzy pulapki, ktore kosztowaly najwiecej
 
@@ -71,18 +109,6 @@ zmiana wartosci nic nie robila. Sprawdzaj, czy szerokosci wynikaja z
 warunkow, ktore SAME wracaja (pelny FIFO wraca, bo sie oprozznia). Warunek,
 ktory w obrebie klatki nie wraca, zamienia gotowosc w zakleszczenie --
 patrz `HOUGH_MAX_VOTES` w `docs/register_map.md`.
-scripts/
-  create_quartus_project.tcl generuje projekt Quartus w build/quartus
-  create_edge_subsystem.tcl generuje maly system Platform Designer
-  create_dma_subsystem.tcl generuje akcelerator z mSGDMA read/write
-  quartus_env.sh       dodaje Quartus/Questa 26.1 do PATH
-  run_qsys_edge_subsystem.sh generuje build/platform/domofon_edge_subsystem.qsys
-  run_qsys_dma_subsystem.sh generuje build/platform/domofon_dma_subsystem.qsys
-  run_quartus_analysis.sh Analysis & Elaboration w Quartus
-  run_quartus_compile.sh pelna kompilacja bez GUI
-  run_questa.sh        uruchomienie symulacji w Questa FSE
-  run_verilator.sh      uruchomienie symulacji, jesli Verilator jest dostepny
-```
 
 ## MVP
 
