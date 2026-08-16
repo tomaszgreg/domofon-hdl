@@ -1,33 +1,76 @@
 # Domofon HDL
 
 Projekt HDL dla akceleratora FPGA toru analizy obrazu z `domofon/prototyp`.
-Pierwszy kamien milowy przyspiesza regularne operacje pikselowe:
+Platforma: Agilex 5 (`A5EB013BB23BE4SCS`), plytka DE25-Nano.
 
-- konwersja RGB/BGR do skali szarosci,
-- okno 3x3 dla filtracji strumieniowej,
-- mapa krawedzi Sobel dla detekcji telefonu,
-- Laplacian i akumulacja statystyk ostrosci twarzy w ROI.
+Na plytce pracuja **trzy niezalezne bloki obliczeniowe**:
 
-Docelowa platforma to Agilex 5. Rdzenie sa pisane tak, aby mnozenia i
-akumulacje mogly mapowac sie na bloki DSP, a bufory linii na M20K/MLAB.
+1. **tor pikselowy** -- skala szarosci, okno 3x3, Sobel, Laplacian i
+   statystyki ostrosci w ROI, po **4 piksele na takt**;
+2. **Hough generacji 2** -- 15 rownoleglych pasow theta z akumulatorem w
+   M20K; zrzucany w calosci zamiast strumienia trafien;
+3. **silnik CNN** -- wykonuje calą siec z bloba w LPDDR4B; napedza SFace
+   (rozpoznawanie) i YuNet (detekcja), z preprocesorem budujacym wejscie
+   detektora wprost ze strumienia I420.
+
+Wszystkie trzy dziela jeden wrapper Avalon-MM (`domofon_edge_accel_mm`) i
+jego mape rejestrow, opisana w `docs/register_map.md`.
 
 ## Struktura
 
 ```text
 docs/
-  architecture.md       architektura etapow akceleratora
-  register_map.md      plan rejestrow wrappera Avalon-MM
-constraints/
-  domofon_pixel_core.sdc minimalny zegar dla analizy Quartusa
-ip/
-  domofon_edge_accel_mm/ opis IP dla Platform Designer
+  register_map.md        mapa rejestrow wrappera -- 56 rejestrow, sprawdzona z RTL
+  architecture.md        etapy toru pikselowego
+  cnn_engine_format.md   format bloba wag
+  yunet_on_cnn_engine.md YuNet na tym samym silniku
+  sface_cnn_engine_plan.md   plan i metoda dla SFace
+  cnn_v1_timing_retro.md retrospektywa zamykania czasowego v1
+  bringup.md             uruchamianie na plytce
+constraints/             SDC
+ip/                      opisy IP dla Platform Designer
+sim/                     testbenche
 rtl/
-  domofon_pixel_core.sv rdzen strumieniowy MVP
-  domofon_edge_stream_wrapper.sv wrapper strumieniowy edge-map pod DMA
-  domofon_edge_accel_mm.sv top Avalon-MM/Avalon-ST pod Platform Designer
-  preproc_pkg.sv        stale i funkcje pomocnicze
-sim/
-  tb_domofon_pixel_core.sv prosty testbench RTL
+  -- tor pikselowy
+  domofon_pixel_core.sv        rdzen strumieniowy, 1 px/takt
+  domofon_pixel_core_x2.sv     ten sam rdzen, 2 px/takt
+  domofon_pixel_core_x4.sv     ten sam rdzen, 4 px/takt (produkcyjny)
+  domofon_pixel_filter.sv      arytmetyka 3x3 wyjeta z rdzenia, wspolna dla x4
+  domofon_edge_stream_wrapper.sv     wrapper edge-map pod DMA
+  domofon_edge_stream_wrapper_x4.sv  wersja x4 + kolejka kandydatow Hougha
+  domofon_hough_voter.sv       voter Hougha gen 2, akumulator w BRAM
+  -- silnik CNN
+  domofon_cnn_top.sv           wszystko CNN, co siedzi w golden_top
+  domofon_cnn_engine.sv        sekwencer warstw + rdzenie obliczeniowe
+  domofon_cnn_pw_core.sv       splot punktowy 1x1 (+ mac_lane, mac_hex16)
+  domofon_cnn_dw_core.sv       splot glebokosciowy 3x3 (+ mac_lane, mac_octet)
+  domofon_cnn_requant.sv       stopien wyjsciowy: skalowanie i obciecie
+  domofon_cnn_axi.sv           port pamieci silnika na AXI4 do LPDDR4B
+  domofon_cnn_mem_cdc.sv       mostek miedzy domenami zegara dla tego portu
+  domofon_cnn_preproc.sv       I420 -> skwantowane int8 wejscie detektora
+  domofon_cnn_preproc_x4.sv    ten sam preprocesor, caly beat na takt
+  domofon_cnn_preproc_writer.sv    sciezka wyjsciowa preprocesora
+  -- pozostale
+  domofon_edge_accel_mm.sv     top Avalon-MM/ST, mapa rejestrow, arbitraz
+  domofon_lpddr4b_bringup_master.sv  master AXI4 do weryfikacji drugiego kanalu
+  preproc_pkg.sv               stale i funkcje pomocnicze
+```
+
+## Trzy pulapki, ktore kosztowaly najwiecej
+
+**Arytmetyka w indeksie tablicy zabija wnioskowanie M20K.** Bufory bankowe
+musza miec proste liczniki jako wskazniki; wyrazenie w indeksie zamienia
+pamiec blokowa na rejestry -- zmierzone 16k wobec 147k rejestrow.
+
+**Parametr, ktory jest parametrem tylko z nazwy.** `PF_LEN` mial wskazniki
+zapisane na sztywno jako 5 bitow indeksowane `[3:0]` w czterech miejscach;
+zmiana wartosci nic nie robila. Sprawdzaj, czy szerokosci wynikaja z
+`$clog2`, zanim uwierzysz, ze cos jest konfigurowalne.
+
+**Budzet nie jest wstrzymaniem.** Sygnal gotowosci moze zalezec tylko od
+warunkow, ktore SAME wracaja (pelny FIFO wraca, bo sie oprozznia). Warunek,
+ktory w obrebie klatki nie wraca, zamienia gotowosc w zakleszczenie --
+patrz `HOUGH_MAX_VOTES` w `docs/register_map.md`.
 scripts/
   create_quartus_project.tcl generuje projekt Quartus w build/quartus
   create_edge_subsystem.tcl generuje maly system Platform Designer

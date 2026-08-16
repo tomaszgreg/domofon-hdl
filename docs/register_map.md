@@ -34,9 +34,78 @@ tabeli sa podane jako offsety bajtowe widziane przez software.
 | `0x6c` | `FRAME_START_CYCLE` | R | wartosc `CYCLE_COUNTER` zatrzaśnięta na `frame_start_accept` |
 | `0x70` | `LAST_PIXEL_CYCLE` | R | wartosc `CYCLE_COUNTER` zatrzaśnięta na kazdym przyjętym pikselu |
 | `0x74` | `HOUGH_CONTROL` | R/W | bit0 `enable` -- wlacza `domofon_hough_voter`; bit1 `mode_dump` -- 0=strumien rekordow trafien (legacy/walidacja), 1=dump akumulatora z BRAM (produkcyjny); tryb zatrzaskiwany na `frame_start` |
-| `0x78` | `HOUGH_MAX_VOTES` | R/W | limit pikseli krawedzi przetwarzanych w jednej klatce; reset domyslny 100000 (software ustawia 200000 dla dump / 93000 dla hits -- patrz `internal/fpgaaccel/accel.go`) |
+| `0x78` | `HOUGH_MAX_VOTES` | R/W | limit pikseli krawedzi przyjetych do glosowania w jednej klatce; reset domyslny 100000 (software: 200000 dla dump, 93000 dla hits -- `internal/fpgaaccel/accel.go`) |
 | `0x7c` | `HOUGH_HIT_COUNT` | R | tryb hits: liczba wyemitowanych rekordow; tryb dump: laczna liczba zbinowanych glosow (45 x przyjete piksele) -- musi byc rowna sumie wszystkich binow dumpu (niezmiennik sprawdzany przez software co klatke) |
 | `0x80` | `HOUGH_DROPPED_COUNT` | R | liczba pikseli krawedzi odrzuconych (pelny bufor FIFO, limit `HOUGH_MAX_VOTES`, lub piksele przybyle podczas init/dump/clear bankow) |
+
+**Budzet wstrzymuje GLOSOWANIE, nie PRZYJMOWANIE** -- do 16 sierpnia 2026 bylo
+odwrotnie i zakleszczalo klatke. `cand_ready` zalezalo od `budget_ok`, a
+poniewaz budzet nie wraca w obrebie klatki, raz wyczerpany zamykal odbior
+kandydatow na dobre: kolejka w `domofon_edge_stream_wrapper_x4` nie schodzila
+do zera, `pipeline_done` sie nie zapalalo, voter nie dostawal konca klatki i
+zrzut akumulatora nigdy nie startowal. Host widzial `dma_hough_write dispatcher
+timed out` i klatke 1000 ms zamiast 80.
+
+Teraz kandydaci ponad budzet sa odbierani i odrzucani (`push_ok` dalej pilnuje
+budzetu, `HOUGH_DROPPED_COUNT` je liczy). Zweryfikowane na plytce budzetem
+przycietym do 20 000 przy 91 000 krawedzi: zero zakleszczen, klatka 81-97 ms.
+
+Uwaga na software: zacisk 93 000 dotyczy TEJ klatki w trybie hits, ale byl
+zapisywany do trwalego pola akceleratora -- jedna klatka bez Hougha obnizala
+budzet wszystkich pozniejszych z 200 000 na 93 000.
+
+## Silnik CNN (`domofon_cnn_top`) i tozsamosc tkaniny
+
+Ta czesc mapy byla nieudokumentowana do 16 sierpnia 2026, mimo ze stoi na niej
+wszystko: SFace, YuNet i preprocesor. Ponizsze wprost z
+`domofon_edge_accel_mm.sv` (bloki zapisu i odczytu CSR).
+
+| adres | rejestr | dostep | znaczenie |
+|---|---|---|---|
+| `0x84` | `CNN_CTRL` | R/W | zapis: bit0 `start` (impuls), bit1 `mem_owner`; odczyt: bit1 `mem_owner`, bit0 zawsze 0 |
+| `0x88` | `CNN_STATUS` | R | bit0 `busy`, bit1 `done`, `[7:2] layer` (numer warstwy w locie), bit8 `mem_rack_seq` |
+| `0x8c` | `CNN_BLOB` | R/W | baza bloba wag w LPDDR4B |
+| `0x90` | `CNN_BUFA` | R/W | bufor aktywacji A |
+| `0x94` | `CNN_BUFB` | R/W | bufor aktywacji B |
+| `0x98` | `CNN_BUFIN` | R/W | baza wejscia; **bit0 = 1 wlacza ekspansje im2col w tkaninie** |
+| `0x9c` | `CNN_BUFOUT` | R/W | baza wyjscia (drain FC) |
+| `0xa0` | `CNN_MEM_ADDR` | R/W | adres okna pamieci; **odczyt jest multipleksowany**: przy uploadzie zwraca adres uploadu, przy serii DMA adres serii, poza tym wartosc zapisana przez hosta |
+| `0xa4` | `CNN_MEM_WDATA` | W | slowo do zapisania w LPDDR4B |
+| `0xa8` | `CNN_MEM_CMD` | W | wyzwolenie odczytu/zapisu przez okno CSR (sciezka wolna, ~10-20 MB/s) |
+| `0xac` | `CNN_MEM_RDATA` | R | slowo odczytane |
+| `0xb0` | `CNN_WORDS` | R | licznik przyjetych zapisow; sluzy do sprawdzenia, czy upload doszedl |
+| `0xb4` | `FPGA_ID` | R | `[31:16]` magic `0xD0F0`, `[15:0]` wersja interfejsu (obecnie 2) |
+| `0xb8` | `FPGA_CAPS` | R | maska mozliwosci, patrz nizej |
+| `0xbc` | `CNN_DMA_COUNT` | R/W | liczba slow do odczytania seria przez `dma_hough_write` |
+| `0xc0` | `CNN_DMA_CTRL` | R/W | zapis bit0 `start`; odczyt bit1 `busy` |
+| `0xc4` | `CNN_UP_COUNT` | R/W | liczba slow uploadu seria |
+| `0xc8` | `CNN_UP_CTRL` | R/W | zapis bit0 `start`; odczyt bit1 `busy` |
+| `0xcc` | `CNN_DMA_GROUP` | R/W | dlugosc grupy przy odczycie z przeskokiem (0 = ciagly) |
+| `0xd0` | `CNN_DMA_STRIDE` | R/W | przeskok po grupie (0 = ciagly) |
+
+`FPGA_CAPS`, bit po bicie: 0 `CNN_ENGINE`, 1 `CNN_IM2COL`, 2 `CNN_RAW_FC`,
+3 `HOUGH_GEN2`, 4 `CNN_RESULT_DMA`, 5 `CNN_UPLOAD_DMA`, 6 `CNN_DMA_STRIDE`,
+7 `CNN_EXPAND_ANY`, 8 `PREPROC`, 9 `SOFT_RESET`, 10 `HOUGH_QUEUE`.
+
+**Sprawdzaj mozliwosci, nie zakladaj ich.** Starszy bitstream bez danego bitu
+nie zglasza bledu -- po prostu liczy co innego i zwraca wynik wygladajacy
+poprawnie. Tak raz zamienil rozpoznawanie twarzy w szum po starcie ze starego
+obrazu w QSPI.
+
+**`dma_hough_write` jest wspoldzielony** miedzy zrzut akumulatora Hougha a
+odczyt wynikow CNN. W tkaninie zrodlo Hougha jest multipleksowane na
+`cnn_dma_busy`:
+
+```systemverilog
+assign ast_hough_valid = cnn_dma_busy ? dma_valid_r : hough_src_valid;
+```
+
+Czyli nieposprzatany odczyt CNN zabiera ze soba kontrole telefonu. Odwrotnie
+tez: `cnn_dma_state` zeruje sie WYLACZNIE na `rst_n` -- nie siega go ani reset
+dispatcherow, ani `cnn_soft_rst` (ten idzie do `domofon_cnn_top`, a FSM siedzi
+w module MM). Reset dispatchera pod stojacym FSM uwiezi go na dobre.
+
+---
 
 `enable` uzbraja akcelerator. Przetwarzanie faktycznie startuje na pierwszym
 zaakceptowanym `startofpacket` strumienia pikseli. `busy` jest ustawiane od SOP
