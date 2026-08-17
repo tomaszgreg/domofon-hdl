@@ -459,6 +459,28 @@ module domofon_edge_accel_mm #(
   logic [31:0] light_count;
   logic [63:0] light_sum;
 
+  // Statistics reach the CSR readdata mux through a latch, not straight from
+  // the pixel core. The core's accumulators were the system clock's critical
+  // path: 2026-08-17, at a 110MHz target, the worst setup path in the whole
+  // clk_100 domain was s1_lapsq[1][3] -> av_readdata_pre[16] with ELEVEN
+  // logic levels and 0.001ns of slack -- one picosecond. The fitter retimes
+  // (see golden_top.fit.retime.rpt), so the 64-bit accumulate adder ends up
+  // combinationally in front of the mux and the launch register is the
+  // per-lane partial, not lap_sumsq itself. A register right at the mux gives
+  // that boundary back.
+  //
+  // Latched on frame_done rather than every cycle, for three reasons. The
+  // values are only meaningful then anyway (see the "valid once frame_done
+  // has fired" note above). Latching a cycle later than the final accumulate
+  // would hand software the value from before it. And software reads each
+  // 64-bit statistic as two 32-bit transactions, so freezing them removes any
+  // chance of the halves coming from different frames -- today that cannot
+  // happen because the accumulators stand still after the frame, but it stops
+  // being something the next change has to remember.
+  logic [31:0] stat_lap_count_r,   stat_light_count_r;
+  logic signed [63:0] stat_lap_sum_r;
+  logic [63:0] stat_lap_sumsq_r,   stat_light_sum_r;
+
   logic config_valid;
   logic frame_start_accept;
 
@@ -891,6 +913,13 @@ module domofon_edge_accel_mm #(
       if (frame_done) begin
         status_busy <= 1'b0;
         status_done <= 1'b1;
+        // Same edge that raises status_done, so anything software can see as
+        // finished already has its statistics held. See the declarations.
+        stat_lap_count_r   <= lap_count;
+        stat_lap_sum_r     <= lap_sum;
+        stat_lap_sumsq_r   <= lap_sumsq;
+        stat_light_count_r <= light_count;
+        stat_light_sum_r   <= light_sum;
       end
 
       // One clock wide, and the pointer moves after it: the write above sets
@@ -1038,14 +1067,14 @@ module domofon_edge_accel_mm #(
         ADDR_GRAY_ADDR_HI: avs_readdata = gray_addr[63:32];
         ADDR_SRC_STRIDE: avs_readdata = src_stride;
         ADDR_EDGE_STRIDE: avs_readdata = edge_stride;
-        ADDR_LAP_COUNT: avs_readdata = lap_count;
-        ADDR_LAP_SUM_LO: avs_readdata = lap_sum[31:0];
-        ADDR_LAP_SUM_HI: avs_readdata = lap_sum[63:32];
-        ADDR_LAP_SUMSQ_LO: avs_readdata = lap_sumsq[31:0];
-        ADDR_LAP_SUMSQ_HI: avs_readdata = lap_sumsq[63:32];
-        ADDR_LIGHT_COUNT: avs_readdata = light_count;
-        ADDR_LIGHT_SUM_LO: avs_readdata = light_sum[31:0];
-        ADDR_LIGHT_SUM_HI: avs_readdata = light_sum[63:32];
+        ADDR_LAP_COUNT: avs_readdata = stat_lap_count_r;
+        ADDR_LAP_SUM_LO: avs_readdata = stat_lap_sum_r[31:0];
+        ADDR_LAP_SUM_HI: avs_readdata = stat_lap_sum_r[63:32];
+        ADDR_LAP_SUMSQ_LO: avs_readdata = stat_lap_sumsq_r[31:0];
+        ADDR_LAP_SUMSQ_HI: avs_readdata = stat_lap_sumsq_r[63:32];
+        ADDR_LIGHT_COUNT: avs_readdata = stat_light_count_r;
+        ADDR_LIGHT_SUM_LO: avs_readdata = stat_light_sum_r[31:0];
+        ADDR_LIGHT_SUM_HI: avs_readdata = stat_light_sum_r[63:32];
         ADDR_CYCLE_COUNTER: avs_readdata = cycle_counter;
         ADDR_FRAME_START_CYCLE: avs_readdata = frame_start_cycle;
         ADDR_LAST_PIXEL_CYCLE: avs_readdata = last_pixel_cycle;

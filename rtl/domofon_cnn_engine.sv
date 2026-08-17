@@ -335,7 +335,28 @@ module domofon_cnn_engine #(
     // One source word feeds four output words. Iterating the INPUT grid and
     // pushing four copies reads each source once; iterating the output grid
     // would read it four times.
-    logic [31:0] rs_iy, rs_ix, rs_ct;
+    //
+    // These three counters carry clk_cnn's critical path: at 32 bits their
+    // carry chains are the longest thing in the domain, and resize is 2 of 89
+    // layers, so the logic sits there costing Fmax while barely running.
+    //
+    // 12 bits, and deliberately NOT sized from what resize needs. Measured
+    // 2026-08-17 over both blobs: resize layers peak at in_w 40, in_h 24 and
+    // TWO channel tiles. Sizing from that is precisely the mistake that made
+    // rd_stream_len slice in_tiles[6:0] because "YuNet never exceeds 2" --
+    // it truncated SFace's 1568 tiles to 32 and stopped face recognition
+    // matching anyone for a day (0ab4546). So the width comes from the
+    // largest value any layer of either network carries: in_w 320 (9 b) and
+    // in_tiles 1568 (11 b). 12 leaves margin over both.
+    localparam int RS_W = 12;
+    logic [RS_W-1:0] rs_iy, rs_ix, rs_ct;
+    // Registered bounds, computed once when the layer starts. The loop must
+    // not compare against the 32-bit descriptor fields: `rs_ix + 32'd1 <
+    // d_in_w` widens the arithmetic back to 32 bits and leaves the wide
+    // comparator on the path, so narrowing the counters alone buys nothing.
+    // Comparing for equality against a registered last value keeps both the
+    // adder and the comparator at RS_W.
+    logic [RS_W-1:0] rs_iy_last, rs_ix_last, rs_ct_last;
     logic [1:0]  rs_quad;
     logic [255:0] rs_word;
 
@@ -1331,6 +1352,23 @@ module domofon_cnn_engine #(
                         // already a multiple of 32, and in_tiles is only
                         // being assigned this cycle so it is not readable yet.
                         rs_tile32    <= dv_icp;
+                        // Loop bounds, narrowed once here so the hot loop can
+                        // compare at RS_W. Every layer has at least one of
+                        // each, so the -1 cannot underflow.
+                        rs_ix_last <= RS_W'(d_in_w   - 32'd1);
+                        rs_iy_last <= RS_W'(d_in_h   - 32'd1);
+                        rs_ct_last <= RS_W'((dv_icp >> 5) - 32'd1);
+                        // synthesis translate_off
+                        // A descriptor past RS_W would wrap the counters and
+                        // spin forever rather than produce wrong numbers --
+                        // a hung frame, which on the board only shows up as
+                        // the driver's 300ms timeout and a fabric reset. Both
+                        // benches must fail loudly instead.
+                        if (d_in_w > (1 << RS_W) || d_in_h > (1 << RS_W)
+                            || (dv_icp >> 5) > (1 << RS_W))
+                            $fatal(1, "resize: wymiar przekracza RS_W=%0d (in_w=%0d in_h=%0d tiles=%0d)",
+                                   RS_W, d_in_w, d_in_h, dv_icp >> 5);
+                        // synthesis translate_on
                         rs_rd_addr_r <= buf_base(d_src) + d_src_off;
                         rs_row_base  <= buf_base(d_dst) + d_dst_off;
                         rs_col_off   <= '0;
@@ -1547,22 +1585,24 @@ module domofon_cnn_engine #(
                             // jumps from tile in_tiles-1 of the even column to
                             // tile 0 two columns on, i.e. by rs_tile32 + 32.
                             rs_rd_addr_r <= rs_rd_addr_r + 32'd32;
-                            if (rs_ct + 32'd1 < in_tiles) begin
-                                rs_ct <= rs_ct + 32'd1;
+                            // Equality against the registered bound, not
+                            // `+1 < d_in_w` -- see RS_W's declaration.
+                            if (rs_ct != rs_ct_last) begin
+                                rs_ct <= rs_ct + 1'b1;
                                 rs_col_off  <= rs_col_off + 32'd32;
                                 rs_pix_base <= rs_pix_base + 32'd32;
                                 state <= R_RD;
                             end else begin
                                 rs_ct <= '0;
-                                if (rs_ix + 32'd1 < d_in_w) begin
-                                    rs_ix <= rs_ix + 32'd1;
+                                if (rs_ix != rs_ix_last) begin
+                                    rs_ix <= rs_ix + 1'b1;
                                     rs_col_off  <= rs_col_off + rs_tile32 + 32'd32;
                                     rs_pix_base <= rs_pix_base + rs_tile32 + 32'd32;
                                     state <= R_RD;
                                 end else begin
                                     rs_ix <= '0;
-                                    if (rs_iy + 32'd1 < d_in_h) begin
-                                        rs_iy <= rs_iy + 32'd1;
+                                    if (rs_iy != rs_iy_last) begin
+                                        rs_iy <= rs_iy + 1'b1;
                                         // two output rows per input row
                                         rs_row_base <= rs_row_base + (rs_row_stride << 1);
                                         rs_col_off  <= '0;
