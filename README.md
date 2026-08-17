@@ -200,3 +200,33 @@ Jesli instalacja jest gdzie indziej, ustaw:
 ```bash
 export ALTERA_PRO_ROOT=/sciezka/do/altera_pro/26.1
 ```
+
+## Co zmierzono jako nieopłacalne (17 sierpnia 2026)
+
+Zapisane, żeby nikt nie zaczynał tych wątków od zera. Wszystkie liczby z
+pomiaru, nie z oszacowania.
+
+**Zegary są wyczerpane.** A/B na powtarzalnej pętli: 100/180 → 110/198 MHz dało
+−4,3% czasu detekcji, a 110 → 115,8 MHz **nic**. Silnik jest głodzony, nie za
+wolny — czeka na pamięć, a czekania szybszy zegar nie skraca. Obecna nastawa to
+5% pod Fmax, świadomie: przy 1% zapas na kontrolerze pamięci spadał do 0,001 ns
+i zamknięcie zależało od ziarna fittera.
+
+**Arbitraż portu pamięci nie ma czego oddać.** Model kosztu płytkowego (61
+warstw, R²=0,998) daje zwrotom kierunku 6,2 ms z 59,7 — i to jest sufit przy
+zwrotach zredukowanych do zera. Arbitraż już pakuje po **46 operacji na zwrot**.
+Realnie do wzięcia 2–4 ms, za zmianę w najdelikatniejszej części projektu.
+
+**Grupowanie zapisów w małych warstwach zakleszcza silnik.** Próba cofnięta:
+strumień odczytu nie ruszy, dopóki kolejka zapisów nie zejdzie, więc trzymanie
+paczki przez całą warstwę zatrzymuje maxpool na `M_STR`. Szczegóły i dlaczego
+zawężenie flagi też nie pomoże — w historii repozytorium.
+
+**Prefetch: `PF_LEN` 32 → 64 daje +2,8%** przepustowości silnika, zmierzone na
+obu sieciach w `tb_domofon_cnn_memstall` (okno 10 ms, LAT=40; okno domyślne 1 ms
+NIE zawiera odczytów aktywacji, czyli 82% ruchu). To jedyna niewykorzystana
+pozycja w tkaninie. Wielotransakcyjne czytanie przestało być opłacalne, bo
+dłuższa paczka zabrała mu przedmiot ataku.
+
+**Największa pozycja to cykle strukturalne: 63% czasu silnika** — własne
+przestępowanie automatu przez stany. Nie tyka ich żadna z powyższych dróg.
