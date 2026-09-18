@@ -129,7 +129,7 @@ skopiowany do `build/` generuje sie w `build/`, a powstaly `.qip` odwoluje sie
 wylacznie wzglednie (10 odwolan przez `$::quartus(qip_path)`, zero sciezek
 bezwzglednych) -- czyli wytwory sa przenosne.
 
-## Trzy pulapki, ktore kosztowaly najwiecej
+## Cztery pulapki, ktore kosztowaly najwiecej
 
 **Arytmetyka w indeksie tablicy zabija wnioskowanie M20K.** Bufory bankowe
 musza miec proste liczniki jako wskazniki; wyrazenie w indeksie zamienia
@@ -144,6 +144,15 @@ zmiana wartosci nic nie robila. Sprawdzaj, czy szerokosci wynikaja z
 warunkow, ktore SAME wracaja (pelny FIFO wraca, bo sie oprozznia). Warunek,
 ktory w obrebie klatki nie wraca, zamienia gotowosc w zakleszczenie --
 patrz `HOUGH_MAX_VOTES` w `docs/register_map.md`.
+
+**Dwie sieci, dwa benche -- zawsze oba.** Silnik prowadzi YuNet i SFace, a ich
+ksztalty ledwo sie pokrywaja: 10 sierpnia 2026 dziewiec commitow zweryfikowanych
+wylacznie benchem YuNeta zostawilo regresje, przez ktora rozpoznawanie twarzy
+nie pasowalo do nikogo przez dobe. **`tb_domofon_cnn_engine_yunet` 61/61 nie
+mowi nic o SFace.** Do tego kazdy bench kompiluj od zera (`vdel -all` w
+`compile.do`): nieaktualna biblioteka `work` przyjmuje nieznany plusarg bez
+slowa, wiec identyczny wynik dwoch konfiguracji znaczy zwykle "parametr nie
+zadzialal", a nie "zmiana bez wplywu".
 
 ## MVP
 
@@ -204,7 +213,9 @@ export ALTERA_PRO_ROOT=/sciezka/do/altera_pro/26.1
 ## Co zmierzono jako nieopłacalne (17 sierpnia 2026)
 
 Zapisane, żeby nikt nie zaczynał tych wątków od zera. Wszystkie liczby z
-pomiaru, nie z oszacowania.
+pomiaru, nie z oszacowania. Droga, która do tych wniosków doprowadziła —
+czternaście buildów z kosztami w ALM i Fmax oraz stanowisko pomiarowe — jest
+w [`docs/proby_optymalizacji_2026-08.md`](docs/proby_optymalizacji_2026-08.md).
 
 **Zegary są wyczerpane.** A/B na powtarzalnej pętli: 100/180 → 110/198 MHz dało
 −4,3% czasu detekcji, a 110 → 115,8 MHz **nic**. Silnik jest głodzony, nie za
