@@ -28,3 +28,8 @@ build/yunet/
 # sciezke katalogu generacji -- w repozytorium rozjezdzalyby sie u kazdego,
 # kto ma klon w innym miejscu.
 /ip/domofon_lpddr4b_subsys/src/*/
+
+# Wytwory pythona: kompilatory wag sa uruchamiane z repozytorium, wiec
+# interpreter sieje tu plikami .pyc. Piec z nich trafilo do historii.
+__pycache__/
+*.pyc
